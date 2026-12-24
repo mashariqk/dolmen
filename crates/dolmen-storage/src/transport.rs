@@ -424,6 +424,7 @@ fn write_staged(temporary: &Path, destination: &Path, bytes: &[u8]) -> Result<()
     file.sync_all()?;
     drop(file);
     std::fs::rename(temporary, destination)?;
+    #[cfg(unix)]
     if let Some(parent) = destination.parent() {
         std::fs::File::open(parent)?.sync_all()?;
     }
