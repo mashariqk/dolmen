@@ -1,0 +1,30 @@
+[package]
+name = "dolmen-stream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Capability-gated loopback media streaming for Dolmen"
+
+[features]
+default = []
+fuse-mount = []
+winfsp-mount = []
+
+[dependencies]
+axum.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+dolmen-format = { path = "../dolmen-format", version = "0.1.0" }
+dolmen-storage = { path = "../dolmen-storage", version = "0.1.0" }
+futures.workspace = true
+getrandom.workspace = true
+nfs3_server.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+dolmen-crypto = { path = "../dolmen-crypto", version = "0.1.0" }

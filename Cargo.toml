@@ -1,0 +1,81 @@
+[package]
+name = "dolmen-governance"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license-file = "LICENSE"
+description = "Architecture and supply-chain guardrails for the Dolmen workspace"
+repository = "https://github.com/mashariqk/dolmen"
+publish = false
+
+[workspace]
+members = [
+    ".",
+    "crates/dolmen-memlock",
+    "crates/dolmen-crypto",
+    "crates/dolmen-auth",
+    "crates/dolmen-format",
+    "crates/dolmen-storage",
+    "crates/dolmen-stream",
+    "crates/dolmen-daemon",
+    "crates/dolmen-cli",
+]
+exclude = ["apps/dolmen-desktop/src-tauri"]
+default-members = [
+    ".",
+    "crates/dolmen-memlock",
+    "crates/dolmen-crypto",
+    "crates/dolmen-auth",
+    "crates/dolmen-format",
+    "crates/dolmen-storage",
+    "crates/dolmen-stream",
+    "crates/dolmen-daemon",
+    "crates/dolmen-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license-file = "LICENSE"
+repository = "https://github.com/mashariqk/dolmen"
+
+[workspace.dependencies]
+aes-gcm = "0.10.3"
+argon2 = "0.5.3"
+axum = "0.8.9"
+blake3 = "1.8.3"
+bytes = "1.12.2"
+chacha20poly1305 = "0.10.1"
+crc32fast = "1.5.0"
+fastcdc = "5.0.0"
+futures = "0.3.31"
+getrandom = "0.4.0"
+globset = "0.4.18"
+hkdf = "0.12.4"
+indicatif = "0.18.6"
+libc = "0.2.177"
+moka = { version = "0.12.11", features = ["future"] }
+nfs3_server = "0.12.1"
+opendal = { version = "0.60.0", features = ["services-s3", "services-b2", "services-webdav", "services-fs"] }
+postcard = { version = "1.1.3", default-features = false, features = ["use-std"] }
+rpassword = "7.4.0"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.228", features = ["derive"] }
+sha2 = "0.10.9"
+subtle = "2.6.1"
+thiserror = "2.0.17"
+tokio = { version = "1.48.0", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+url = "2.5.7"
+walkdir = "2.5.0"
+windows-sys = { version = "0.61.2", features = ["Win32_System_Memory", "Win32_Foundation"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+zeroize = { version = "1.8.2", features = ["derive"] }
+zstd = "0.13.3"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+panic = "abort"
+strip = "symbols"

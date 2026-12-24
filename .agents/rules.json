@@ -1,0 +1,7 @@
+{
+  "rules": [
+    ".agents/rules/crypto-and-auth.md",
+    ".agents/rules/pack-storage-and-stream.md",
+    ".agents/rules/daemon-cli-and-desktop-ux.md"
+  ]
+}

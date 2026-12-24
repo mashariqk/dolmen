@@ -1,0 +1,23 @@
+[package]
+name = "dolmen-format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Keyed chunking and fixed-size encrypted Dolmen packs"
+
+[dependencies]
+blake3.workspace = true
+crc32fast.workspace = true
+dolmen-crypto = { path = "../dolmen-crypto", version = "0.1.0" }
+fastcdc.workspace = true
+getrandom.workspace = true
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }

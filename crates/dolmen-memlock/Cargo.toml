@@ -1,0 +1,17 @@
+[package]
+name = "dolmen-memlock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Page-aligned locked secret memory for Dolmen"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dependencies]
+zeroize.workspace = true

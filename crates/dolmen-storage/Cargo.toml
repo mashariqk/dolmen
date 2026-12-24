@@ -1,0 +1,27 @@
+[package]
+name = "dolmen-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Dual-mode transport, encrypted index, snapshots, and frame caches"
+
+[dependencies]
+blake3.workspace = true
+dolmen-crypto = { path = "../dolmen-crypto", version = "0.1.0" }
+dolmen-format = { path = "../dolmen-format", version = "0.1.0" }
+futures.workspace = true
+getrandom.workspace = true
+globset.workspace = true
+moka.workspace = true
+opendal.workspace = true
+postcard.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+walkdir.workspace = true
+zeroize.workspace = true
+url.workspace = true
+zstd.workspace = true

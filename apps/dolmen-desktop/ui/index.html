@@ -1,0 +1,138 @@
+<!-- SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNC-1.1 -->
+<!-- Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE -->
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Dolmen</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <svg class="symbol-defs" aria-hidden="true">
+    <symbol id="dolmen-logo-symbol" viewBox="0 0 64 64">
+      <path d="M8 7h48v11H8zM13 18h13v39H13zM38 18h13v39H38z" fill="currentColor"/>
+      <path d="M26 48h12v9H26z" fill="currentColor" opacity=".45"/>
+    </symbol>
+    <symbol id="shield-symbol" viewBox="0 0 24 24">
+      <path d="M12 2 20 5v6c0 5-3.4 9.2-8 11-4.6-1.8-8-6-8-11V5z" fill="none" stroke="currentColor" stroke-width="1.8"/>
+    </symbol>
+  </svg>
+
+  <div id="app">
+    <aside id="sidebar" aria-label="Main navigation">
+      <div class="brand">
+        <svg class="brand-mark" aria-hidden="true"><use href="#dolmen-logo-symbol"/></svg>
+        <div class="brand-copy"><strong>Dolmen</strong><span>Private cloud backup</span></div>
+        <button id="sidebar-toggle" class="icon-button" title="Toggle sidebar" aria-label="Toggle sidebar">⌘\</button>
+      </div>
+      <label class="field-label" for="repository-select">Repository</label>
+      <select id="repository-select" aria-label="Active repository"></select>
+      <button id="new-repository" class="secondary full-width">New repository</button>
+      <nav>
+        <button class="nav-item active" data-view="overview"><span>Overview</span><span id="overview-count" class="count-pill">0</span></button>
+        <button class="nav-item" data-view="snapshots"><span>Snapshots</span><span id="snapshot-count" class="count-pill">0</span></button>
+        <button class="nav-item" data-view="security"><span>Security &amp; devices</span></button>
+      </nav>
+      <div class="sidebar-bottom">
+        <svg class="security-icon" aria-hidden="true"><use href="#shield-symbol"/></svg>
+        <span id="daemon-label">Background service ready</span>
+        <button id="lock-button" class="secondary full-width" hidden>Lock</button>
+      </div>
+    </aside>
+
+    <main id="list-pane">
+      <header class="pane-header">
+        <div><p class="eyebrow">Protected archive</p><h1 id="list-title">Snapshots</h1></div>
+        <button id="new-snapshot" class="primary">New snapshot</button>
+      </header>
+      <div id="browser-tools">
+        <label class="search-box"><span class="sr-only">Search snapshots</span><input id="snapshot-search" type="search" placeholder="Search tags or dates" autocomplete="off"></label>
+        <div id="list-summary">No snapshots yet</div>
+      </div>
+      <div id="snapshot-list" class="item-list" role="list"></div>
+      <div id="security-list" class="item-list" role="list" hidden></div>
+      <div id="error-banner" class="error-banner" role="alert" hidden></div>
+    </main>
+
+    <section id="detail-pane" aria-live="polite">
+      <div id="empty-detail" class="centered-state">
+        <svg class="empty-mark" aria-hidden="true"><use href="#dolmen-logo-symbol"/></svg>
+        <h2>Your archive, within reach</h2>
+        <p>Select a snapshot to browse files, restore, or stream media without downloading the whole archive.</p>
+      </div>
+
+      <div id="unlock-view" class="unlock-layout" hidden>
+        <svg class="unlock-mark" aria-hidden="true"><use href="#dolmen-logo-symbol"/></svg>
+        <p class="eyebrow">Zero-knowledge workspace</p>
+        <h2>Unlock Dolmen</h2>
+        <p id="unlock-repository" class="muted">Choose a repository to continue.</p>
+        <button id="biometric-unlock" class="primary hero" hidden>Unlock with Touch ID</button>
+        <form id="unlock-form">
+          <label class="field-label" for="unlock-password">Master password</label>
+          <input id="unlock-password" class="secret-input" type="password" autocomplete="current-password" required>
+          <button type="submit" class="primary full-width">Unlock with password</button>
+        </form>
+        <button id="recovery-unlock" class="text-button">Use an offline recovery kit</button>
+        <p id="unlock-error" class="inline-error" role="alert"></p>
+      </div>
+
+      <div id="snapshot-detail" class="detail-layout" hidden>
+        <header class="detail-header">
+          <div><p class="eyebrow">Snapshot</p><h2 id="detail-title">Files</h2><p id="detail-subtitle" class="muted"></p></div>
+          <button id="restore-snapshot" class="secondary">Restore…</button>
+        </header>
+        <section class="media-card">
+          <label class="field-label" for="media-file">Stream a media file</label>
+          <select id="media-file"></select>
+          <button id="start-stream" class="primary">Open in media player</button>
+          <p class="muted small">A revocable local link is opened by your player. It expires when you lock Dolmen.</p>
+        </section>
+        <section>
+          <h3>Files</h3>
+          <div id="file-list" class="file-list"></div>
+        </section>
+      </div>
+
+      <div id="security-detail" class="detail-layout" hidden>
+        <header class="detail-header"><div><p class="eyebrow">Access without re-encryption</p><h2>Security &amp; devices</h2></div></header>
+        <p class="muted">Password and slot changes rewrite only the 64 KiB repository header. Keep a separate recovery kit and a backup security key.</p>
+        <div class="action-grid">
+          <button id="add-biometric" class="secondary">Add this device</button>
+          <button id="add-yubikey" class="secondary">Add security key</button>
+          <button id="add-recovery" class="secondary">Create recovery kit</button>
+          <button id="rotate-password" class="secondary">Change password</button>
+        </div>
+        <section><h3>Unlock slots</h3><div id="slot-detail-list" class="file-list"></div></section>
+      </div>
+    </section>
+  </div>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+
+  <div id="modal-backdrop" class="modal-backdrop" hidden>
+    <section id="security-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <header class="modal-header"><h2 id="modal-title">Security action</h2><button id="modal-close" class="icon-button" aria-label="Close dialog">×</button></header>
+      <p id="modal-description" class="muted"></p>
+      <form id="security-form">
+        <div id="modal-path-wrap"><label class="field-label" for="modal-path">Folder</label><div class="input-row"><input id="modal-path" type="text" autocomplete="off"><button id="choose-modal-path" type="button" class="secondary">Choose…</button></div></div>
+        <div id="modal-profile-wrap"><label class="field-label" for="modal-profile">Storage profile</label><select id="modal-profile"><option value="SyncFolder">Cloud-synced folder</option><option value="ObjectStore">Direct object storage</option></select></div>
+        <div id="modal-label-wrap"><label class="field-label" for="modal-label">Label</label><input id="modal-label" type="text" autocomplete="off"></div>
+        <div id="modal-new-password-wrap" hidden><label class="field-label" for="modal-new-password">New master password</label><input id="modal-new-password" class="secret-input" type="password" autocomplete="new-password"></div>
+        <div id="modal-human-wrap">
+          <label class="field-label" for="modal-human-slot">Confirm with</label>
+          <select id="modal-human-slot"></select>
+        </div>
+        <div id="modal-password-wrap">
+          <label class="field-label" for="modal-password">Current master password</label>
+          <input id="modal-password" class="secret-input" type="password" autocomplete="current-password">
+          <p class="muted small">Human confirmation is required for this security change.</p>
+        </div>
+        <button id="modal-submit" type="submit" class="primary full-width">Continue</button>
+      </form>
+    </section>
+  </div>
+</body>
+</html>

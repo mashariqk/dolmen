@@ -1,0 +1,23 @@
+[package]
+name = "dolmen-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Thin command-line client for dolmend"
+
+[[bin]]
+name = "dolmen"
+path = "main.rs"
+
+[dependencies]
+clap = { version = "4.5.53", features = ["derive"] }
+dolmen-daemon = { path = "../dolmen-daemon", version = "0.1.0" }
+indicatif.workspace = true
+rpassword.workspace = true
+serde.workspace = true
+serde_json = "1.0.149"
+thiserror.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
