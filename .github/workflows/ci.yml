@@ -18,6 +18,7 @@ jobs:
       - run: git init --object-format=sha256
       - uses: actions/checkout@v4
         with:
+          clean: false
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@master
         with:
