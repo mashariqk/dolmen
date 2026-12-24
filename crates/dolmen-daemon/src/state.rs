@@ -917,10 +917,8 @@ fn write_recovery(path: &Path, kit: &RecoveryKit) -> Result<()> {
 }
 
 fn open_index(unlocked: &UnlockedHeader) -> Result<EncryptedIndex> {
-    let runtime = RuntimePaths::current()?;
-    let path = runtime
-        .directory
-        .join(format!("{}.db", encode_hex(&unlocked.header.repo_uuid)));
+    let directory = RuntimePaths::cache_directory()?;
+    let path = directory.join(format!("{}.db", encode_hex(&unlocked.header.repo_uuid)));
     let key = unlocked
         .keyring()
         .derive_subkey(unlocked.keyring().active_epoch(), "dolmen.v1.data-aead")?;

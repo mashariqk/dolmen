@@ -78,6 +78,25 @@ impl RuntimePaths {
         }
     }
 
+    pub fn cache_directory() -> Result<PathBuf> {
+        #[cfg(unix)]
+        {
+            Self::current()
+                .map(|paths| paths.directory)
+                .map_err(|_| DaemonError::Transport)
+        }
+        #[cfg(windows)]
+        {
+            let base = std::env::var_os("LOCALAPPDATA")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .ok_or(DaemonError::Transport)?;
+            let directory = base.join("Dolmen").join("cache");
+            create_runtime_dir(&directory).map_err(|_| DaemonError::Transport)?;
+            Ok(directory)
+        }
+    }
+
     pub fn read_cookie(&self) -> Result<Zeroizing<Vec<u8>>> {
         if !self.cookie.exists() {
             let mut cookie = Zeroizing::new(vec![0_u8; 32]);
