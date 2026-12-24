@@ -69,11 +69,12 @@
         <p class="eyebrow">Zero-knowledge workspace</p>
         <h2>Unlock Dolmen</h2>
         <p id="unlock-repository" class="muted">Choose a repository to continue.</p>
+        <button id="choose-unlock-repository" type="button" class="secondary full-width">Choose existing repository…</button>
         <button id="biometric-unlock" class="primary hero" hidden>Unlock with Touch ID</button>
         <form id="unlock-form">
           <label class="field-label" for="unlock-password">Master password</label>
           <input id="unlock-password" class="secret-input" type="password" autocomplete="current-password" required>
-          <button type="submit" class="primary full-width">Unlock with password</button>
+          <button id="unlock-submit" type="submit" class="primary full-width">Unlock with password</button>
         </form>
         <button id="recovery-unlock" class="text-button">Use an offline recovery kit</button>
         <p id="unlock-error" class="inline-error" role="alert"></p>
@@ -117,7 +118,7 @@
       <header class="modal-header"><h2 id="modal-title">Security action</h2><button id="modal-close" class="icon-button" aria-label="Close dialog">×</button></header>
       <p id="modal-description" class="muted"></p>
       <form id="security-form">
-        <div id="modal-path-wrap"><label class="field-label" for="modal-path">Folder</label><div class="input-row"><input id="modal-path" type="text" autocomplete="off"><button id="choose-modal-path" type="button" class="secondary">Choose…</button></div></div>
+        <div id="modal-path-wrap"><label id="modal-path-label" class="field-label" for="modal-path">Folder</label><div class="input-row"><input id="modal-path" type="text" autocomplete="off"><button id="choose-modal-path" type="button" class="secondary">Choose…</button></div></div>
         <div id="modal-profile-wrap"><label class="field-label" for="modal-profile">Storage profile</label><select id="modal-profile"><option value="SyncFolder">Cloud-synced folder</option><option value="ObjectStore">Direct object storage</option></select></div>
         <div id="modal-label-wrap"><label class="field-label" for="modal-label">Label</label><input id="modal-label" type="text" autocomplete="off"></div>
         <div id="modal-new-password-wrap" hidden><label class="field-label" for="modal-new-password">New master password</label><input id="modal-new-password" class="secret-input" type="password" autocomplete="new-password"></div>
@@ -130,6 +131,7 @@
           <input id="modal-password" class="secret-input" type="password" autocomplete="current-password">
           <p class="muted small">Human confirmation is required for this security change.</p>
         </div>
+        <p id="modal-error" class="inline-error" role="alert"></p>
         <button id="modal-submit" type="submit" class="primary full-width">Continue</button>
       </form>
     </section>

@@ -21,7 +21,10 @@ impl DesktopState {
     }
 }
 
-async fn request(app: &AppHandle, request: DaemonRequest) -> Result<DaemonResponse, String> {
+async fn request<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    request: DaemonRequest,
+) -> Result<DaemonResponse, String> {
     let state = app.state::<DesktopState>();
     let mut guard = state.client.lock().await;
     if guard.is_none() {
@@ -48,6 +51,9 @@ async fn request(app: &AppHandle, request: DaemonRequest) -> Result<DaemonRespon
             ErrorCode::AuthenticationFailed | ErrorCode::Locked => "Unlock failed. Check the repository and credential, then try again.".to_owned(),
             ErrorCode::HumanVerificationRequired => "Confirm your master password or registered security key before changing security settings.".to_owned(),
             ErrorCode::Integrity => "Dolmen could not verify this encrypted data. Use an immutable backup copy and run verification again.".to_owned(),
+            ErrorCode::Transport => "Dolmen could not read or write the repository. Check the folder or cloud connection and try again.".to_owned(),
+            ErrorCode::InvalidRequest if message == "invalid request" => "Dolmen could not complete that action with the selected path or item.".to_owned(),
+            ErrorCode::Unavailable => "That feature is unavailable on this device.".to_owned(),
             _ => message,
         });
     }
@@ -55,7 +61,7 @@ async fn request(app: &AppHandle, request: DaemonRequest) -> Result<DaemonRespon
 }
 
 #[tauri::command]
-async fn get_status(app: AppHandle) -> Result<DaemonStatus, String> {
+async fn get_status<R: tauri::Runtime>(app: AppHandle<R>) -> Result<DaemonStatus, String> {
     match request(&app, DaemonRequest::GetStatus).await? {
         DaemonResponse::Status(status) => Ok(status),
         _ => Err("Unexpected service response.".to_owned()),
@@ -63,8 +69,8 @@ async fn get_status(app: AppHandle) -> Result<DaemonStatus, String> {
 }
 
 #[tauri::command]
-async fn initialize_repository(
-    app: AppHandle,
+async fn initialize_repository<R: tauri::Runtime>(
+    app: AppHandle<R>,
     repository: String,
     profile: StorageProfile,
     cipher: FrameCipher,
@@ -91,8 +97,8 @@ async fn initialize_repository(
 }
 
 #[tauri::command]
-async fn unlock_repository(
-    app: AppHandle,
+async fn unlock_repository<R: tauri::Runtime>(
+    app: AppHandle<R>,
     repository: Option<String>,
     method: UnlockMethod,
     secret: Option<Secret>,
@@ -116,13 +122,15 @@ async fn unlock_repository(
 }
 
 #[tauri::command]
-async fn lock_repository(app: AppHandle, hard: bool) -> Result<(), String> {
+async fn lock_repository<R: tauri::Runtime>(app: AppHandle<R>, hard: bool) -> Result<(), String> {
     request(&app, DaemonRequest::LockRepo { hard }).await?;
     Ok(())
 }
 
 #[tauri::command]
-async fn list_snapshots(app: AppHandle) -> Result<Vec<dolmen_storage::SnapshotSummary>, String> {
+async fn list_snapshots<R: tauri::Runtime>(
+    app: AppHandle<R>,
+) -> Result<Vec<dolmen_storage::SnapshotSummary>, String> {
     match request(&app, DaemonRequest::ListSnapshots { tag: None }).await? {
         DaemonResponse::Snapshots(snapshots) => Ok(snapshots),
         _ => Err("Unexpected service response.".to_owned()),
@@ -130,8 +138,8 @@ async fn list_snapshots(app: AppHandle) -> Result<Vec<dolmen_storage::SnapshotSu
 }
 
 #[tauri::command]
-async fn create_snapshot(
-    app: AppHandle,
+async fn create_snapshot<R: tauri::Runtime>(
+    app: AppHandle<R>,
     sources: Vec<PathBuf>,
     tags: Vec<String>,
 ) -> Result<dolmen_storage::SnapshotReport, String> {
@@ -151,8 +159,8 @@ async fn create_snapshot(
 }
 
 #[tauri::command]
-async fn inspect_snapshot(
-    app: AppHandle,
+async fn inspect_snapshot<R: tauri::Runtime>(
+    app: AppHandle<R>,
     snapshot_id: String,
 ) -> Result<dolmen_storage::SnapshotManifest, String> {
     match request(&app, DaemonRequest::InspectSnapshot { snapshot_id }).await? {
@@ -162,8 +170,8 @@ async fn inspect_snapshot(
 }
 
 #[tauri::command]
-async fn restore_snapshot(
-    app: AppHandle,
+async fn restore_snapshot<R: tauri::Runtime>(
+    app: AppHandle<R>,
     snapshot_id: String,
     target: PathBuf,
 ) -> Result<u64, String> {
@@ -256,8 +264,8 @@ async fn revoke_slot(app: AppHandle, slot_id: u8, human: HumanProof) -> Result<(
 }
 
 #[tauri::command]
-async fn start_stream(
-    app: AppHandle,
+async fn start_stream<R: tauri::Runtime>(
+    app: AppHandle<R>,
     snapshot_id: String,
     virtual_path: String,
 ) -> Result<StreamInfo, String> {
@@ -277,7 +285,10 @@ async fn start_stream(
 }
 
 #[tauri::command]
-async fn stop_stream(app: AppHandle, stream_id: String) -> Result<(), String> {
+async fn stop_stream<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    stream_id: String,
+) -> Result<(), String> {
     request(&app, DaemonRequest::StopMediaStream { stream_id }).await?;
     Ok(())
 }
@@ -390,5 +401,176 @@ pub fn run() {
     if let Err(error) = result {
         eprintln!("Dolmen desktop stopped: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::sync::Arc;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Result<Self, Box<dyn Error>> {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!("dm-d-{unique:x}"));
+            std::fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn read_media_range(url: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+        let address = url
+            .strip_prefix("http://127.0.0.1:")
+            .ok_or("stream URL is not loopback")?;
+        let (port, target) = address.split_once('/').ok_or("stream path is missing")?;
+        let mut connection =
+            tokio::net::TcpStream::connect(("127.0.0.1", port.parse::<u16>()?)).await?;
+        connection
+            .write_all(
+                format!(
+                    "GET /{target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nRange: bytes=0-4\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let mut response = Vec::new();
+        connection.read_to_end(&mut response).await?;
+        Ok(response)
+    }
+
+    #[tokio::test]
+    async fn snapshot_commands_work_over_the_desktop_ipc_connection() -> TestResult {
+        let temporary = TestDir::new()?;
+        let runtime = temporary.0.join("runtime");
+        std::fs::create_dir(&runtime)?;
+        #[cfg(unix)]
+        let endpoint = runtime.join("d.sock").to_string_lossy().into_owned();
+        #[cfg(windows)]
+        let endpoint = format!(r"\\.\pipe\dolmen-desktop-test-{}", std::process::id());
+        let paths = RuntimePaths {
+            endpoint,
+            cookie: runtime.join("ipc.cookie"),
+            directory: runtime,
+        };
+        let daemon = Daemon::with_providers(
+            Arc::new(MemoryFido2::new([10_u8; 32])),
+            Arc::new(MemoryDevice::new()),
+        )
+        .await?;
+        let server = tokio::spawn(serve_at(daemon.clone(), paths.clone()));
+        let mut client = None;
+        for _ in 0..20 {
+            if let Ok(connected) = DaemonClient::connect_to(&paths).await {
+                client = Some(connected);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let client = match client {
+            Some(client) => client,
+            None => DaemonClient::connect_to(&paths).await?,
+        };
+        let app = tauri::test::mock_app();
+        assert!(app.manage(DesktopState {
+            client: Mutex::new(Some(client)),
+        }));
+        let repository = temporary
+            .0
+            .join("repository")
+            .to_string_lossy()
+            .into_owned();
+        let repo_uuid = initialize_repository(
+            app.handle().clone(),
+            repository.clone(),
+            StorageProfile::SyncFolder,
+            FrameCipher::Aes256Gcm,
+            Secret::new("desktop test password".to_owned()),
+        )
+        .await?;
+        assert!(!repo_uuid.is_empty());
+        lock_repository(app.handle().clone(), true).await?;
+        unlock_repository(
+            app.handle().clone(),
+            Some(repository),
+            UnlockMethod::Password,
+            Some(Secret::new("desktop test password".to_owned())),
+        )
+        .await?;
+        assert!(get_status(app.handle().clone()).await?.unlocked);
+
+        let source = temporary.0.join("source");
+        std::fs::create_dir(&source)?;
+        std::fs::write(source.join("note.txt"), b"restored contents")?;
+        std::fs::write(source.join("movie.mp4"), b"video payload")?;
+        let report = create_snapshot(
+            app.handle().clone(),
+            vec![source],
+            vec!["desktop test".to_owned()],
+        )
+        .await?;
+        assert_eq!(report.summary.file_count, 2);
+        let status = get_status(app.handle().clone()).await?;
+        assert!(status.unlocked);
+        let snapshots = list_snapshots(app.handle().clone()).await?;
+        assert_eq!(snapshots.len(), 1);
+        let manifest = inspect_snapshot(app.handle().clone(), report.summary.id.clone()).await?;
+        assert_eq!(manifest.id_hex(), report.summary.id);
+        assert!(
+            manifest
+                .files
+                .iter()
+                .any(|file| file.path == "source/note.txt")
+        );
+
+        let restored = restore_snapshot(
+            app.handle().clone(),
+            report.summary.id,
+            temporary.0.join("restored"),
+        )
+        .await?;
+        assert_eq!(restored, 2);
+        assert_eq!(
+            std::fs::read(temporary.0.join("restored/source/note.txt"))?,
+            b"restored contents"
+        );
+        assert_eq!(
+            std::fs::read(temporary.0.join("restored/source/movie.mp4"))?,
+            b"video payload"
+        );
+
+        let stream = start_stream(
+            app.handle().clone(),
+            manifest.id_hex(),
+            "source/movie.mp4".to_owned(),
+        )
+        .await?;
+        let response = read_media_range(&stream.url).await?;
+        assert!(response.starts_with(b"HTTP/1.1 206"));
+        assert!(response.ends_with(b"video"));
+        stop_stream(app.handle().clone(), stream.id).await?;
+        let revoked = read_media_range(&stream.url).await?;
+        assert!(revoked.starts_with(b"HTTP/1.1 403"));
+
+        lock_repository(app.handle().clone(), true).await?;
+        assert!(!get_status(app.handle().clone()).await?.unlocked);
+        request(app.handle(), DaemonRequest::Shutdown).await?;
+        server.await??;
+        Ok(())
     }
 }

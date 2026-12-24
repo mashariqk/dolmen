@@ -10,6 +10,7 @@ const state = {
   selectedSnapshotId: null,
   view: "overview",
   home: "",
+  pendingRepository: "",
   detailGeneration: 0,
   sessionState: "locked",
   modalAction: null,
@@ -46,6 +47,7 @@ function clearMessages() {
   setVisible("error-banner", false);
   byId("error-banner").textContent = "";
   byId("unlock-error").textContent = "";
+  byId("modal-error").textContent = "";
 }
 
 function showError(error) {
@@ -53,6 +55,7 @@ function showError(error) {
   byId("error-banner").textContent = message;
   setVisible("error-banner", true);
   byId("unlock-error").textContent = message;
+  byId("modal-error").textContent = message;
 }
 
 function showToast(message) {
@@ -86,15 +89,21 @@ function formatBytes(bytes) {
   return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[index]}`;
 }
 
+function selectedRepositoryDescriptor() {
+  const repository = state.status && state.status.repository;
+  return state.pendingRepository || (repository ? repository.descriptor : "");
+}
+
 function renderRepository() {
   const select = byId("repository-select");
   select.replaceChildren();
-  const repository = state.status && state.status.repository;
+  const descriptor = selectedRepositoryDescriptor();
   const option = document.createElement("option");
-  option.value = repository ? repository.descriptor : "";
-  option.textContent = repository ? formatHome(repository.descriptor) : "Choose a repository";
+  option.value = descriptor;
+  option.textContent = descriptor ? formatHome(descriptor) : "No repository selected";
   select.append(option);
-  byId("unlock-repository").textContent = repository ? formatHome(repository.descriptor) : "Choose a repository to continue.";
+  byId("unlock-repository").textContent = descriptor ? formatHome(descriptor) : "Choose an existing repository or create a new one.";
+  byId("unlock-submit").disabled = !descriptor;
 }
 
 function renderSession() {
@@ -109,7 +118,7 @@ function renderSession() {
   setVisible("security-detail", state.view === "security" && unlocked);
   setVisible("empty-detail", unlocked && state.view !== "security" && !state.manifest);
   setVisible("snapshot-detail", unlocked && state.view !== "security" && Boolean(state.manifest));
-  const biometric = state.status && state.status.biometric_enrolled && !state.status.lock_requires_human_credential;
+  const biometric = state.status && state.status.biometric_enrolled && !state.status.lock_requires_human_credential && selectedRepositoryDescriptor();
   setVisible("biometric-unlock", Boolean(biometric));
   const platform = navigator.userAgent.includes("Windows") ? "Windows Hello" : "Touch ID";
   byId("biometric-unlock").textContent = `Unlock with ${platform}`;
@@ -185,8 +194,12 @@ async function refreshStatus() {
   if (generation !== state.detailGeneration) return;
   state.status = status;
   if (!status.unlocked) {
+    state.snapshots = [];
+    state.slots = [];
     state.manifest = null;
     state.selectedSnapshotId = null;
+    renderSnapshots();
+    renderSlots();
   }
   renderSession();
   if (status.unlocked) {
@@ -277,14 +290,20 @@ function openModal(action) {
     "recovery-unlock": "Use an offline recovery kit",
   };
   byId("modal-title").textContent = titles[action];
-  byId("modal-description").textContent = action === "new-repository" ? "Choose an empty, private destination. Your cloud provider never receives the master key." : "Review this action, then confirm with a human credential.";
+  const descriptions = {
+    "new-repository": "Choose an empty, private destination. Your cloud provider never receives the master key.",
+    "new-snapshot": "Choose a folder to back up. Dolmen encrypts its files into your active repository.",
+  };
+  byId("modal-description").textContent = descriptions[action] || "Review this action, then confirm with a human credential.";
+  byId("modal-path-label").textContent = action === "new-snapshot" ? "Folder to back up" : "Repository folder";
+  byId("modal-path").placeholder = action === "new-snapshot" ? "Choose a folder containing your files" : "Choose an empty repository folder";
   setVisible("modal-path-wrap", ["new-repository", "new-snapshot"].includes(action));
   setVisible("modal-profile-wrap", action === "new-repository");
   setVisible("modal-label-wrap", ["add-biometric", "add-yubikey"].includes(action));
   setVisible("modal-new-password-wrap", ["new-repository", "rotate-password"].includes(action));
   setVisible("modal-human-wrap", !["new-repository", "new-snapshot", "recovery-unlock"].includes(action));
   setVisible("modal-password-wrap", !["new-repository", "new-snapshot"].includes(action));
-  byId("modal-path").value = state.status && state.status.repository ? state.status.repository.descriptor : "";
+  byId("modal-path").value = "";
   byId("modal-label").value = action === "add-yubikey" ? "Backup security key" : "This device";
   byId("modal-password").value = "";
   byId("modal-new-password").value = "";
@@ -307,16 +326,24 @@ async function submitModal() {
   const action = state.modalAction;
   if (!action) return;
   byId("modal-submit").disabled = true;
+  if (action === "new-snapshot") byId("modal-submit").textContent = "Creating snapshot…";
+  let createdSnapshotId = null;
   try {
     if (action === "new-repository") {
+      const repository = byId("modal-path").value.trim();
+      if (!repository) throw new Error("Choose a folder for the new repository.");
       await invoke("initialize_repository", {
-        repository: byId("modal-path").value,
+        repository,
         profile: byId("modal-profile").value,
         cipher: "Aes256Gcm",
         password: byId("modal-new-password").value,
       });
+      state.pendingRepository = "";
     } else if (action === "new-snapshot") {
-      await invoke("create_snapshot", { sources: [byId("modal-path").value], tags: [] });
+      const source = byId("modal-path").value.trim();
+      if (!source) throw new Error("Choose a folder to back up.");
+      const report = await invoke("create_snapshot", { sources: [source], tags: [] });
+      createdSnapshotId = report.summary.id;
     } else if (action === "add-biometric") {
       await invoke("enroll_biometric", { label: byId("modal-label").value, human: humanProof() });
     } else if (action === "add-yubikey") {
@@ -330,22 +357,40 @@ async function submitModal() {
       if (!master) throw new Error("No master password slot is enrolled.");
       await invoke("rotate_password", { slotId: master.id, newPassword: byId("modal-new-password").value, advanceEpoch: false, human: humanProof() });
     } else if (action === "recovery-unlock") {
-      await invoke("unlock_repository", { repository: null, method: "Recovery", secret: byId("modal-password").value });
+      const repository = selectedRepositoryDescriptor();
+      if (!repository) throw new Error("Choose an existing repository before using a recovery kit.");
+      await invoke("unlock_repository", { repository, method: "Recovery", secret: byId("modal-password").value });
+      state.pendingRepository = "";
     }
     closeModal();
     await refreshStatus();
-    showToast(action === "new-snapshot" ? "Snapshot sealed." : "Dolmen updated securely.");
+    if (createdSnapshotId) await selectSnapshot(createdSnapshotId);
+    showToast(action === "new-snapshot" ? "Snapshot created and ready to browse." : "Dolmen updated securely.");
   } finally {
     byId("modal-submit").disabled = false;
+    byId("modal-submit").textContent = action === "new-snapshot" ? "Create snapshot" : "Continue";
   }
 }
 
 async function unlock(method) {
   clearMessages();
+  const repository = selectedRepositoryDescriptor();
+  if (!repository) throw new Error("Choose an existing repository folder first.");
   const secret = method === "Password" ? byId("unlock-password").value : null;
-  await invoke("unlock_repository", { repository: null, method, secret });
+  await invoke("unlock_repository", { repository, method, secret });
+  state.pendingRepository = "";
   byId("unlock-password").value = "";
   await refreshStatus();
+}
+
+async function chooseExistingRepository() {
+  clearMessages();
+  const repository = await invoke("choose_folder", { title: "Choose an existing Dolmen repository" });
+  if (repository) {
+    state.pendingRepository = repository;
+    renderRepository();
+    byId("unlock-password").focus();
+  }
 }
 
 async function startStream() {
@@ -398,6 +443,7 @@ function bindEvents() {
   byId("rotate-password").addEventListener("click", () => openModal("rotate-password"));
   byId("recovery-unlock").addEventListener("click", () => openModal("recovery-unlock"));
   byId("biometric-unlock").addEventListener("click", () => unlock("Biometric").catch(showError));
+  byId("choose-unlock-repository").addEventListener("click", () => chooseExistingRepository().catch(showError));
   byId("unlock-form").addEventListener("submit", (event) => {
     event.preventDefault();
     unlock("Password").catch(showError);
@@ -419,9 +465,14 @@ function bindEvents() {
     submitModal().catch(showError);
   });
   byId("choose-modal-path").addEventListener("click", async () => {
-    const title = state.modalAction === "new-snapshot" ? "Choose files to back up" : "Choose a repository folder";
-    const path = await invoke("choose_folder", { title });
-    if (path) byId("modal-path").value = path;
+    clearMessages();
+    try {
+      const title = state.modalAction === "new-snapshot" ? "Choose a folder to back up" : "Choose a repository folder";
+      const path = await invoke("choose_folder", { title });
+      if (path) byId("modal-path").value = path;
+    } catch (error) {
+      showError(error);
+    }
   });
   byId("start-stream").addEventListener("click", () => startStream().catch(showError));
   byId("restore-snapshot").addEventListener("click", () => restoreSnapshot().catch(showError));

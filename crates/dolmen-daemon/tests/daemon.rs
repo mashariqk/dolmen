@@ -245,3 +245,70 @@ async fn encrypted_ipc_rejects_wrong_cookie_and_closes_during_shutdown() -> Test
     assert!(DaemonClient::connect_to(&paths).await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn snapshot_progress_does_not_desynchronize_client_requests() -> TestResult {
+    let temporary = TestDir::new()?;
+    let runtime = temporary.0.join("runtime");
+    std::fs::create_dir(&runtime)?;
+    #[cfg(unix)]
+    let endpoint = runtime.join("d.sock").to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let endpoint = format!(r"\\.\pipe\dolmen-snapshot-test-{}", std::process::id());
+    let paths = RuntimePaths {
+        endpoint,
+        cookie: runtime.join("ipc.cookie"),
+        directory: runtime,
+    };
+    let daemon = Daemon::with_providers(
+        Arc::new(MemoryFido2::new([9_u8; 32])),
+        Arc::new(MemoryDevice::new()),
+    )
+    .await?;
+    daemon
+        .process(DaemonRequest::InitRepo {
+            descriptor: descriptor(&temporary.0.join("repo"))?,
+            profile: StorageProfile::SyncFolder,
+            cipher: FrameCipher::Aes256Gcm,
+            password: password("password"),
+            cloud: None,
+            export_recovery: None,
+        })
+        .await?;
+    let server = tokio::spawn(serve_at(daemon, paths.clone()));
+    let mut client = connect_with_retry(&paths).await?;
+    let rejected = client
+        .request(&DaemonRequest::CreateSnapshot {
+            sources: vec![temporary.0.join("repo")],
+            tags: Vec::new(),
+            excludes: Vec::new(),
+        })
+        .await?;
+    assert!(matches!(
+        rejected,
+        DaemonResponse::Error {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+    let source = temporary.0.join("source");
+    std::fs::create_dir(&source)?;
+    std::fs::write(source.join("document.txt"), b"snapshot contents")?;
+
+    let created = client
+        .request(&DaemonRequest::CreateSnapshot {
+            sources: vec![source],
+            tags: vec!["desktop".to_owned()],
+            excludes: Vec::new(),
+        })
+        .await?;
+    assert!(matches!(created, DaemonResponse::SnapshotCreated(_)));
+    let status = client.request(&DaemonRequest::GetStatus).await?;
+    assert!(matches!(
+        status,
+        DaemonResponse::Status(ref status) if status.unlocked
+    ));
+    client.request(&DaemonRequest::Shutdown).await?;
+    server.await??;
+    Ok(())
+}

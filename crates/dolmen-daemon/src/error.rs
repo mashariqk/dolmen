@@ -17,6 +17,8 @@ pub enum DaemonError {
     Integrity,
     #[error("invalid request")]
     InvalidRequest,
+    #[error("choose a backup source outside the active repository")]
+    InvalidSnapshotSource,
     #[error("credential provider or mount is unavailable")]
     Unavailable,
     #[error("daemon is shutting down")]

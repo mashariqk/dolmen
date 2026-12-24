@@ -14,8 +14,8 @@ use dolmen_format::{StorageProfile, encode_hex};
 use dolmen_memlock::LockedKeyPage;
 use dolmen_storage::{
     CloudCredentials, CompactOptions, EncryptedIndex, Repository, RepositoryDescriptor,
-    RepositoryReader, SnapshotRequest, atomic_secret_write, compact_packs, create_snapshot,
-    restore_snapshot,
+    RepositoryLocation, RepositoryReader, SnapshotRequest, atomic_secret_write, canonical_source,
+    compact_packs, create_snapshot, restore_snapshot,
 };
 use dolmen_stream::{MediaServer, MountDriver, NfsExport, StreamRegistry, mount_nfs3};
 use tokio::sync::{Mutex, mpsc, watch};
@@ -372,13 +372,14 @@ impl Daemon {
                 tags,
                 excludes,
             } => {
+                let active = session.active.as_ref().ok_or(DaemonError::Locked)?;
+                validate_snapshot_sources(&active.repository, &sources)?;
                 let total = u64::try_from(sources.len()).unwrap_or(u64::MAX);
                 let _ = progress.send(ProgressEvent {
                     phase: "scan".to_owned(),
                     completed: 0,
                     total: Some(total),
                 });
-                let active = session.active.as_ref().ok_or(DaemonError::Locked)?;
                 let unlocked = active.unlocked()?;
                 let repository = active.repository.clone();
                 let index = open_index(&unlocked)?;
@@ -942,6 +943,19 @@ fn map_auth(error: AuthError) -> DaemonError {
     }
 }
 
+fn validate_snapshot_sources(repository: &Repository, sources: &[PathBuf]) -> Result<()> {
+    let RepositoryLocation::Local(repository_root) = &repository.descriptor().location else {
+        return Ok(());
+    };
+    let repository_root = std::fs::canonicalize(repository_root)?;
+    for source in sources {
+        if canonical_source(source)?.starts_with(&repository_root) {
+            return Err(DaemonError::InvalidSnapshotSource);
+        }
+    }
+    Ok(())
+}
+
 pub fn error_code(error: &DaemonError) -> ErrorCode {
     match error {
         DaemonError::AuthenticationFailed | DaemonError::MemoryLock => {
@@ -951,7 +965,9 @@ pub fn error_code(error: &DaemonError) -> ErrorCode {
         DaemonError::Locked => ErrorCode::Locked,
         DaemonError::Transport | DaemonError::Protocol | DaemonError::Task => ErrorCode::Transport,
         DaemonError::Integrity => ErrorCode::Integrity,
-        DaemonError::InvalidRequest => ErrorCode::InvalidRequest,
+        DaemonError::InvalidRequest | DaemonError::InvalidSnapshotSource => {
+            ErrorCode::InvalidRequest
+        }
         DaemonError::Unavailable => ErrorCode::Unavailable,
         DaemonError::Shutdown => ErrorCode::Shutdown,
     }

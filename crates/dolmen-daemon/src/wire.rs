@@ -105,8 +105,8 @@ impl DaemonClient {
     }
 
     pub async fn request(&mut self, request: &DaemonRequest) -> Result<DaemonResponse> {
-        self.wire.send(request).await?;
-        self.wire.receive().await
+        let (response, _) = self.request_with_progress(request).await?;
+        Ok(response)
     }
 
     pub async fn request_with_progress(
