@@ -15,6 +15,7 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
+      - run: git init --object-format=sha256
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
