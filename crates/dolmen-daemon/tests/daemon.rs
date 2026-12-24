@@ -188,8 +188,12 @@ async fn encrypted_ipc_rejects_wrong_cookie_and_closes_during_shutdown() -> Test
     let temporary = TestDir::new()?;
     let runtime = temporary.0.join("r");
     std::fs::create_dir(&runtime)?;
+    #[cfg(unix)]
+    let endpoint = runtime.join("d.sock").to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let endpoint = format!(r"\\.\pipe\dolmen-test-{}", std::process::id());
     let paths = RuntimePaths {
-        endpoint: runtime.join("d.sock").to_string_lossy().into_owned(),
+        endpoint,
         cookie: runtime.join("ipc.cookie"),
         directory: runtime,
     };
