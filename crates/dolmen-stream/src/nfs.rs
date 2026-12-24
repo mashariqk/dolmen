@@ -352,6 +352,7 @@ fn unmount_os(mountpoint: &Path) {
 #[cfg(windows)]
 fn unmount_os(_: &Path) {}
 
+#[cfg(unix)]
 fn run_mount(command: &mut std::process::Command) -> crate::Result<()> {
     let status = command.status()?;
     if status.success() {
@@ -361,4 +362,5 @@ fn run_mount(command: &mut std::process::Command) -> crate::Result<()> {
     }
 }
 
+#[cfg(unix)]
 use std::process::Command;
