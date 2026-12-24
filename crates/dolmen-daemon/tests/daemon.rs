@@ -302,7 +302,10 @@ async fn snapshot_progress_does_not_desynchronize_client_requests() -> TestResul
             excludes: Vec::new(),
         })
         .await?;
-    assert!(matches!(created, DaemonResponse::SnapshotCreated(_)));
+    assert!(
+        matches!(created, DaemonResponse::SnapshotCreated(_)),
+        "snapshot response was {created:?}"
+    );
     let status = client.request(&DaemonRequest::GetStatus).await?;
     assert!(matches!(
         status,
