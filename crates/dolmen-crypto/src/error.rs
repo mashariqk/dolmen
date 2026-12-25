@@ -17,6 +17,8 @@ pub enum CryptoError {
     LastHumanSlot,
     #[error("credential slot was not found")]
     SlotNotFound,
+    #[error("active epoch cannot be removed")]
+    ActiveEpoch,
     #[error("operating system randomness unavailable")]
     Random,
     #[error("local memory protection unavailable")]

@@ -64,6 +64,7 @@ async fn snapshot_vfs_reads_sparse_files_and_starts_loopback_nfs() -> Result<(),
             created_unix: 1,
             epoch: 0,
             tags: Vec::new(),
+            metadata_parts: Vec::new(),
             files: vec![FileEntry {
                 path: "folder/movie.mp4".to_owned(),
                 size: u64::try_from(plaintext.len())?,
@@ -86,6 +87,11 @@ async fn snapshot_vfs_reads_sparse_files_and_starts_loopback_nfs() -> Result<(),
         );
         let vfs = SnapshotVfs::new(reader.clone(), manifest.clone())?;
         let root_handle = FileHandleU64::from(1);
+        assert!(
+            vfs.paths().contains(&"/folder".to_owned()),
+            "{:?}",
+            vfs.paths()
+        );
         let folder = vfs
             .lookup(&root_handle, &filename3::from(&b"folder"[..]))
             .await

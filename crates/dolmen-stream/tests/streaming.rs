@@ -86,6 +86,7 @@ async fn http_ranges_origin_etags_and_revocation_are_enforced() -> TestResult {
         created_unix: 1,
         epoch: 0,
         tags: Vec::new(),
+        metadata_parts: Vec::new(),
         files: vec![FileEntry {
             path: "movie.mp4".to_owned(),
             size: u64::try_from(plaintext.len())?,

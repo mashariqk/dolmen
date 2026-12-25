@@ -53,8 +53,22 @@ async fn handle_connection(
     stream: crate::wire::BoxedIo,
     cookie: &[u8],
 ) -> Result<()> {
-    let mut wire = server_handshake(stream, cookie).await?;
     let mut shutdown = daemon.subscribe_shutdown();
+    let mut wire = tokio::select! {
+        changed = shutdown.changed() => {
+            let _ = changed;
+            return Ok(());
+        }
+        result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server_handshake(stream, cookie),
+        ) => {
+            match result {
+                Ok(wire) => wire?,
+                Err(_) => return Err(DaemonError::Protocol),
+            }
+        }
+    };
     loop {
         if *shutdown.borrow() {
             return Ok(());

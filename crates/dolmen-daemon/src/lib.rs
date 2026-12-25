@@ -14,7 +14,7 @@ pub use dolmen_auth::UnlockOrigin;
 pub use dolmen_crypto::{FrameCipher, KdfCosts, SlotKind};
 pub use dolmen_format::StorageProfile;
 pub use dolmen_storage::{RepositoryDescriptor, RepositoryLocation};
-pub use dolmen_stream::MountDriver;
+pub use dolmen_stream::{MountDriver, MountHydrationMode};
 pub use error::DaemonError;
 pub use protocol::*;
 pub use providers::{MemoryDevice, MemoryFido2};

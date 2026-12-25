@@ -6,15 +6,14 @@ rust-version.workspace = true
 license-file.workspace = true
 repository.workspace = true
 description = "Dolmen headless session daemon and encrypted local IPC"
+include = ["src/**", "tests/**", "Cargo.toml", "LICENSE", "LICENSE-APACHE", "NOTICE"]
 
 [[bin]]
 name = "dolmend"
 path = "src/main.rs"
 
 [dependencies]
-aes-gcm.workspace = true
 blake3.workspace = true
-chacha20poly1305.workspace = true
 dolmen-auth = { path = "../dolmen-auth", version = "0.1.0" }
 dolmen-crypto = { path = "../dolmen-crypto", version = "0.1.0" }
 dolmen-format = { path = "../dolmen-format", version = "0.1.0" }
@@ -31,6 +30,3 @@ thiserror.workspace = true
 tokio.workspace = true
 x25519-dalek.workspace = true
 zeroize.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true

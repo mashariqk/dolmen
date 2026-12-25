@@ -6,6 +6,7 @@ rust-version.workspace = true
 license-file.workspace = true
 repository.workspace = true
 description = "Page-aligned locked secret memory for Dolmen"
+include = ["src/**", "tests/**", "Cargo.toml", "LICENSE", "LICENSE-APACHE", "NOTICE"]
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

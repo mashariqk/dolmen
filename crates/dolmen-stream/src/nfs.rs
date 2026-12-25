@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
+use dolmen_format::{FileEnvelopeEntry, SnapshotEnvelope};
 use dolmen_storage::{RepositoryReader, SnapshotManifest, canonical_restore_root};
 use nfs3_server::nfs3_types::nfs3::{
     fattr3, filename3, ftype3, nfspath3, nfsstat3, nfstime3, specdata3,
@@ -15,138 +16,86 @@ use nfs3_server::tcp::{Builder, NFSTcp};
 use nfs3_server::vfs::{
     DirEntryPlus, FileHandleU64, NextResult, NfsReadFileSystem, ReadDirPlusIterator,
 };
+use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 
 use crate::error::StreamError;
-
-#[derive(Clone)]
-struct Node {
-    name: String,
-    parent: u64,
-    directory: bool,
-    size: u64,
-    modified: u64,
-    path: Option<String>,
-}
-
-impl Node {
-    fn attr(&self, id: u64) -> fattr3 {
-        fattr3 {
-            type_: if self.directory {
-                ftype3::NF3DIR
-            } else {
-                ftype3::NF3REG
-            },
-            mode: if self.directory { 0o555 } else { 0o444 },
-            nlink: 1,
-            uid: 0,
-            gid: 0,
-            size: self.size,
-            used: self.size,
-            rdev: specdata3::default(),
-            fsid: 0,
-            fileid: id,
-            atime: nfs_time(self.modified),
-            mtime: nfs_time(self.modified),
-            ctime: nfs_time(self.modified),
-        }
-    }
-}
-
-fn nfs_time(seconds: u64) -> nfstime3 {
-    nfstime3 {
-        seconds: u32::try_from(seconds).unwrap_or(u32::MAX),
-        nseconds: 0,
-    }
-}
+use crate::vfs::{MountHydrationMode, Vfs, VfsEntry, parent_path};
 
 pub struct SnapshotVfs {
-    reader: RepositoryReader,
-    manifest: Arc<SnapshotManifest>,
-    nodes: BTreeMap<u64, Node>,
+    vfs: Vfs,
+    nodes: BTreeMap<u64, VfsEntry>,
+    ids: BTreeMap<String, u64>,
 }
 
 impl SnapshotVfs {
     pub fn new(reader: RepositoryReader, manifest: SnapshotManifest) -> crate::Result<Self> {
-        let mut nodes = BTreeMap::new();
-        nodes.insert(
-            1,
-            Node {
-                name: "/".to_owned(),
-                parent: 1,
-                directory: true,
-                size: 0,
-                modified: manifest.created_unix,
-                path: None,
-            },
-        );
-        let mut next_id = 2_u64;
-        for file in &manifest.files {
-            let mut parent = 1_u64;
-            let components: Vec<_> = file
-                .path
-                .split('/')
-                .filter(|component| !component.is_empty())
-                .collect();
-            if components.is_empty() {
-                return Err(StreamError::InvalidRequest);
-            }
-            for (index, component) in components.iter().enumerate() {
-                let is_file = index + 1 == components.len();
-                let existing = nodes
-                    .iter()
-                    .find(|(_, node)| node.parent == parent && node.name == *component)
-                    .map(|(id, _)| *id);
-                let id = if let Some(existing) = existing {
-                    existing
-                } else {
-                    let id = next_id;
-                    next_id = next_id.checked_add(1).ok_or(StreamError::InvalidRequest)?;
-                    nodes.insert(
-                        id,
-                        Node {
-                            name: (*component).to_owned(),
-                            parent,
-                            directory: !is_file,
-                            size: if is_file { file.size } else { 0 },
-                            modified: file.modified_unix,
-                            path: is_file.then_some(file.path.clone()),
-                        },
-                    );
-                    id
-                };
-                if is_file {
-                    let node = nodes.get(&id).ok_or(StreamError::InvalidRequest)?;
-                    if node.directory {
-                        return Err(StreamError::InvalidRequest);
-                    }
-                } else if !nodes.get(&id).is_some_and(|node| node.directory) {
-                    return Err(StreamError::InvalidRequest);
-                }
-                parent = id;
-            }
-        }
-        Ok(Self {
+        let id = manifest.id_hex();
+        let envelope = manifest_envelope(&manifest);
+        let vfs = Vfs::new(
             reader,
-            manifest: Arc::new(manifest),
-            nodes,
-        })
+            vec![envelope],
+            Some(&id),
+            MountHydrationMode::SmartOnDemand,
+        )?;
+        vfs.seed_manifest(manifest)?;
+        Self::from_vfs(vfs)
     }
 
-    fn node(&self, id: &FileHandleU64) -> Result<&Node, nfsstat3> {
+    pub fn with_envelopes(
+        reader: RepositoryReader,
+        envelopes: Vec<SnapshotEnvelope>,
+        snapshot_id: Option<&str>,
+        hydration: MountHydrationMode,
+    ) -> crate::Result<Self> {
+        Self::from_vfs(Vfs::new(reader, envelopes, snapshot_id, hydration)?)
+    }
+
+    fn from_vfs(vfs: Vfs) -> crate::Result<Self> {
+        let mut nodes = BTreeMap::new();
+        let mut ids = BTreeMap::new();
+        for (index, path) in vfs.paths().into_iter().enumerate() {
+            let id = if path == "/" {
+                1
+            } else {
+                u64::try_from(index)
+                    .ok()
+                    .and_then(|index| index.checked_add(1))
+                    .ok_or(StreamError::InvalidRequest)?
+            };
+            let entry = vfs.entry(&path)?;
+            ids.insert(path, id);
+            nodes.insert(id, entry);
+        }
+        Ok(Self { vfs, nodes, ids })
+    }
+
+    pub fn paths(&self) -> Vec<String> {
+        self.ids.keys().cloned().collect()
+    }
+
+    fn node(&self, id: &FileHandleU64) -> Result<&VfsEntry, nfsstat3> {
         self.nodes.get(&id.as_u64()).ok_or(nfsstat3::NFS3ERR_NOENT)
     }
 
-    fn children(&self, parent: u64, cookie: u64) -> Vec<DirEntryPlus<FileHandleU64>> {
-        self.nodes
-            .iter()
-            .filter(|(id, node)| node.parent == parent && **id != 1 && **id > cookie)
-            .map(|(id, node)| DirEntryPlus {
-                fileid: *id,
-                name: filename3::from(node.name.clone().into_bytes()),
-                cookie: *id,
-                name_attributes: Some(node.attr(*id)),
-                name_handle: Some(FileHandleU64::from(*id)),
+    fn children(&self, parent: &VfsEntry, cookie: u64) -> Vec<DirEntryPlus<FileHandleU64>> {
+        self.vfs
+            .list(&parent.path)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|entry| {
+                let id = *self.ids.get(&entry.path)?;
+                if id <= cookie {
+                    return None;
+                }
+                let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
+                Some(DirEntryPlus {
+                    fileid: id,
+                    name: filename3::from(name.as_bytes().to_vec()),
+                    cookie: id,
+                    name_attributes: Some(attr(&entry, id)),
+                    name_handle: Some(FileHandleU64::from(id)),
+                })
             })
             .collect()
     }
@@ -173,21 +122,30 @@ impl NfsReadFileSystem for SnapshotVfs {
                 return Ok(*dirid);
             }
             if filename.as_ref() == b".." {
-                return Ok(FileHandleU64::from(directory.parent));
+                let parent = parent_path(&directory.path);
+                let id = self.ids.get(&parent).copied().unwrap_or(1);
+                return Ok(FileHandleU64::from(id));
             }
-            self.nodes
-                .iter()
-                .find(|(_, node)| {
-                    node.parent == dirid.as_u64() && node.name.as_bytes() == filename.as_ref()
-                })
-                .map(|(id, _)| FileHandleU64::from(*id))
+            let path = if directory.path == "/" {
+                format!("/{}", String::from_utf8_lossy(filename.as_ref()))
+            } else {
+                format!(
+                    "{}/{}",
+                    directory.path,
+                    String::from_utf8_lossy(filename.as_ref())
+                )
+            };
+            self.ids
+                .get(&path)
+                .copied()
+                .map(FileHandleU64::from)
                 .ok_or(nfsstat3::NFS3ERR_NOENT)
         })();
         std::future::ready(result)
     }
 
     fn getattr(&self, id: &Self::Handle) -> impl Future<Output = Result<fattr3, nfsstat3>> + Send {
-        std::future::ready(self.node(id).map(|node| node.attr(id.as_u64())))
+        std::future::ready(self.node(id).map(|node| attr(node, id.as_u64())))
     }
 
     fn read(
@@ -196,23 +154,24 @@ impl NfsReadFileSystem for SnapshotVfs {
         offset: u64,
         count: u32,
     ) -> impl Future<Output = Result<(Bytes, bool), nfsstat3>> + Send {
-        let node = self.node(id).cloned();
-        let reader = self.reader.clone();
-        let manifest = self.manifest.clone();
+        let entry = self.node(id).cloned();
+        let vfs = self.vfs.clone();
         async move {
-            let node = node?;
-            let path = node.path.ok_or(nfsstat3::NFS3ERR_ISDIR)?;
-            if offset >= node.size {
-                return Ok((Bytes::new(), true));
+            let entry = entry?;
+            if entry.directory {
+                return Err(nfsstat3::NFS3ERR_ISDIR);
             }
-            let length = u64::from(count).min(node.size - offset);
-            let plaintext = reader
-                .read_file_range(&manifest, &path, offset, length)
+            let plaintext = vfs
+                .read_entry(&entry, offset, u64::from(count))
                 .await
-                .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                .map_err(|error| match error {
+                    StreamError::Forbidden => nfsstat3::NFS3ERR_ACCES,
+                    StreamError::InvalidRequest | StreamError::Range => nfsstat3::NFS3ERR_NOENT,
+                    _ => nfsstat3::NFS3ERR_IO,
+                })?;
             let eof =
-                offset.saturating_add(u64::try_from(plaintext.len()).unwrap_or(0)) >= node.size;
-            Ok((Bytes::from(plaintext.to_vec()), eof))
+                offset.saturating_add(u64::try_from(plaintext.len()).unwrap_or(0)) >= entry.size;
+            Ok((plaintext, eof))
         }
     }
 
@@ -224,7 +183,7 @@ impl NfsReadFileSystem for SnapshotVfs {
         let result = self.node(dirid).and_then(|node| {
             if node.directory {
                 Ok(SnapshotDirectory {
-                    entries: self.children(dirid.as_u64(), cookie),
+                    entries: self.children(node, cookie),
                     index: 0,
                 })
             } else {
@@ -239,6 +198,35 @@ impl NfsReadFileSystem for SnapshotVfs {
         _: &Self::Handle,
     ) -> impl Future<Output = Result<nfspath3<'_>, nfsstat3>> + Send {
         std::future::ready(Err(nfsstat3::NFS3ERR_NOTSUPP))
+    }
+}
+
+fn attr(entry: &VfsEntry, id: u64) -> fattr3 {
+    fattr3 {
+        type_: if entry.directory {
+            ftype3::NF3DIR
+        } else {
+            ftype3::NF3REG
+        },
+        mode: if entry.directory { 0o555 } else { 0o444 },
+        nlink: 1,
+        uid: 0,
+        gid: 0,
+        size: entry.size,
+        used: entry.size,
+        rdev: specdata3::default(),
+        fsid: 0,
+        fileid: id,
+        atime: nfs_time(entry.modified_unix),
+        mtime: nfs_time(entry.modified_unix),
+        ctime: nfs_time(entry.modified_unix),
+    }
+}
+
+fn nfs_time(seconds: u64) -> nfstime3 {
+    nfstime3 {
+        seconds: u32::try_from(seconds).unwrap_or(u32::MAX),
+        nseconds: 0,
     }
 }
 
@@ -261,6 +249,8 @@ impl ReadDirPlusIterator<FileHandleU64> for SnapshotDirectory {
 
 pub struct NfsExport {
     port: u16,
+    hydration: Arc<RwLock<MountHydrationMode>>,
+    last_io: Arc<std::sync::Mutex<std::time::Instant>>,
     task: JoinHandle<()>,
     mountpoint: Option<PathBuf>,
 }
@@ -268,6 +258,14 @@ pub struct NfsExport {
 impl NfsExport {
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    pub fn hydration(&self) -> Arc<RwLock<MountHydrationMode>> {
+        self.hydration.clone()
+    }
+
+    pub fn last_io(&self) -> Arc<std::sync::Mutex<std::time::Instant>> {
+        self.last_io.clone()
     }
 }
 
@@ -286,7 +284,23 @@ pub async fn mount_nfs3(
     mountpoint: &Path,
 ) -> crate::Result<NfsExport> {
     let mountpoint = canonical_restore_root(mountpoint).map_err(|_| StreamError::InvalidRequest)?;
-    let mut export = serve_nfs3(reader, manifest).await?;
+    let vfs = SnapshotVfs::new(reader, manifest)?;
+    let mut export = serve_vfs(vfs).await?;
+    mount_os(export.port, &mountpoint)?;
+    export.mountpoint = Some(mountpoint);
+    Ok(export)
+}
+
+pub async fn mount_nfs3_envelopes(
+    reader: RepositoryReader,
+    envelopes: Vec<SnapshotEnvelope>,
+    snapshot_id: Option<&str>,
+    mountpoint: &Path,
+    hydration: MountHydrationMode,
+) -> crate::Result<NfsExport> {
+    let mountpoint = canonical_restore_root(mountpoint).map_err(|_| StreamError::InvalidRequest)?;
+    let vfs = SnapshotVfs::with_envelopes(reader, envelopes, snapshot_id, hydration)?;
+    let mut export = serve_vfs(vfs).await?;
     mount_os(export.port, &mountpoint)?;
     export.mountpoint = Some(mountpoint);
     Ok(export)
@@ -296,7 +310,27 @@ pub async fn serve_nfs3(
     reader: RepositoryReader,
     manifest: SnapshotManifest,
 ) -> crate::Result<NfsExport> {
-    let vfs = SnapshotVfs::new(reader, manifest)?;
+    serve_vfs(SnapshotVfs::new(reader, manifest)?).await
+}
+
+pub async fn serve_nfs3_envelopes(
+    reader: RepositoryReader,
+    envelopes: Vec<SnapshotEnvelope>,
+    snapshot_id: Option<&str>,
+    hydration: MountHydrationMode,
+) -> crate::Result<NfsExport> {
+    serve_vfs(SnapshotVfs::with_envelopes(
+        reader,
+        envelopes,
+        snapshot_id,
+        hydration,
+    )?)
+    .await
+}
+
+async fn serve_vfs(vfs: SnapshotVfs) -> crate::Result<NfsExport> {
+    let hydration = vfs.vfs.hydration();
+    let last_io = vfs.vfs.last_io();
     let listener = Builder::new()
         .read_only_filesystem(vfs)
         .export_name("/")
@@ -308,16 +342,52 @@ pub async fn serve_nfs3(
     });
     Ok(NfsExport {
         port,
+        hydration,
+        last_io,
         task,
         mountpoint: None,
     })
+}
+
+fn manifest_envelope(manifest: &SnapshotManifest) -> SnapshotEnvelope {
+    SnapshotEnvelope {
+        version: manifest.version,
+        generation: manifest.generation,
+        id: manifest.id,
+        created_unix: manifest.created_unix,
+        epoch: manifest.epoch,
+        tags: manifest.tags.clone(),
+        logical_bytes: manifest
+            .files
+            .iter()
+            .fold(0_u64, |total, file| total.saturating_add(file.size)),
+        manifest_path: "legacy".to_owned(),
+        entries: manifest
+            .files
+            .iter()
+            .map(|file| FileEnvelopeEntry {
+                path: file.path.clone(),
+                size: file.size,
+                modified_unix: file.modified_unix,
+                created_unix: None,
+                unix_mode: file.unix_mode,
+                windows_attributes: file.windows_attributes,
+                mime_type: "application/octet-stream".to_owned(),
+                width: None,
+                height: None,
+                duration_ms: None,
+                preview_snippet: None,
+                thumbnail: None,
+            })
+            .collect(),
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn mount_os(port: u16, mountpoint: &Path) -> crate::Result<()> {
     let options = format!("nfsvers=3,tcp,port={port},mountport={port},nolocks,soft,intr");
     run_mount(
-        Command::new("mount")
+        std::process::Command::new("mount")
             .args(["-t", "nfs", "-o"])
             .arg(options)
             .arg("127.0.0.1:/")
@@ -329,7 +399,7 @@ fn mount_os(port: u16, mountpoint: &Path) -> crate::Result<()> {
 fn mount_os(port: u16, mountpoint: &Path) -> crate::Result<()> {
     let options = format!("vers=3,proto=tcp,port={port},mountport={port},nolock");
     run_mount(
-        Command::new("mount")
+        std::process::Command::new("mount")
             .args(["-t", "nfs", "-o"])
             .arg(options)
             .arg("127.0.0.1:/")
@@ -361,6 +431,3 @@ fn run_mount(command: &mut std::process::Command) -> crate::Result<()> {
         Err(StreamError::Unsupported)
     }
 }
-
-#[cfg(unix)]
-use std::process::Command;

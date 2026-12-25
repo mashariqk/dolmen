@@ -5,13 +5,23 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use dolmen_auth::{AuthError, DeviceProvider, Fido2Enrollment, Fido2Provider};
+use dolmen_crypto::{Header, KdfCosts, NewSlot, RecoveryKit, SlotInput};
 use dolmen_daemon::{
     Daemon, DaemonClient, DaemonRequest, DaemonResponse, ErrorCode, FrameCipher, HumanProof,
     MemoryDevice, MemoryFido2, RuntimePaths, Secret, StorageProfile, UnlockMethod, UnlockOrigin,
     serve_at,
 };
+use dolmen_storage::Repository;
+use zeroize::Zeroizing;
 
 type TestResult = Result<(), Box<dyn Error>>;
+
+const FAST: KdfCosts = KdfCosts {
+    m_cost: 1024,
+    t_cost: 1,
+    p_cost: 1,
+};
 
 struct TestDir(PathBuf);
 impl TestDir {
@@ -313,5 +323,206 @@ async fn snapshot_progress_does_not_desynchronize_client_requests() -> TestResul
     ));
     client.request(&DaemonRequest::Shutdown).await?;
     server.await??;
+    Ok(())
+}
+
+struct SequenceFido2;
+
+impl Fido2Provider for SequenceFido2 {
+    fn enroll(&self, _label: &str, _require_pin: bool) -> Result<Fido2Enrollment, AuthError> {
+        Err(AuthError::ProviderUnavailable)
+    }
+
+    fn unlock(
+        &self,
+        credential_id: &[u8],
+        _salt: &[u8; 32],
+        _require_pin: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, AuthError> {
+        if credential_id == b"bad" {
+            Err(AuthError::AuthenticationFailed)
+        } else {
+            Ok(Zeroizing::new(vec![7_u8; 32]))
+        }
+    }
+}
+
+#[tokio::test]
+async fn soft_resume_requires_a_verified_enrolled_device() -> TestResult {
+    let temporary = TestDir::new()?;
+    let daemon = Daemon::with_providers(
+        Arc::new(MemoryFido2::new([3_u8; 32])),
+        Arc::new(MemoryDevice::new()),
+    )
+    .await?;
+    daemon
+        .process(DaemonRequest::InitRepo {
+            descriptor: descriptor(&temporary.0.join("repo"))?,
+            profile: StorageProfile::SyncFolder,
+            cipher: FrameCipher::Aes256Gcm,
+            password: password("password"),
+            cloud: None,
+            export_recovery: None,
+        })
+        .await?;
+    daemon
+        .process(DaemonRequest::LockRepo { hard: false })
+        .await?;
+    assert!(
+        daemon
+            .process(DaemonRequest::UnlockRepo {
+                descriptor: None,
+                method: UnlockMethod::Auto,
+                slot_id: None,
+                secret: None,
+                cloud: None,
+            })
+            .await
+            .is_err()
+    );
+    daemon
+        .process(DaemonRequest::UnlockRepo {
+            descriptor: None,
+            method: UnlockMethod::Password,
+            slot_id: None,
+            secret: Some(password("password")),
+            cloud: None,
+        })
+        .await?;
+    daemon
+        .process(DaemonRequest::EnrollBiometricSlot {
+            label: "Test device".to_owned(),
+            human: proof(1, "password"),
+        })
+        .await?;
+    daemon
+        .process(DaemonRequest::LockRepo { hard: false })
+        .await?;
+    daemon
+        .process(DaemonRequest::UnlockRepo {
+            descriptor: None,
+            method: UnlockMethod::Auto,
+            slot_id: None,
+            secret: None,
+            cloud: None,
+        })
+        .await?;
+    let DaemonResponse::Status(status) = daemon.process(DaemonRequest::GetStatus).await? else {
+        return Err("status response".into());
+    };
+    assert_eq!(status.origin, Some(UnlockOrigin::DeviceBiometricUnlock));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_responds_while_snapshot_work_is_running() -> TestResult {
+    let temporary = TestDir::new()?;
+    let daemon = Daemon::with_providers(
+        Arc::new(MemoryFido2::new([6_u8; 32])),
+        Arc::new(MemoryDevice::new()),
+    )
+    .await?;
+    daemon
+        .process(DaemonRequest::InitRepo {
+            descriptor: descriptor(&temporary.0.join("repo"))?,
+            profile: StorageProfile::SyncFolder,
+            cipher: FrameCipher::Aes256Gcm,
+            password: password("password"),
+            cloud: None,
+            export_recovery: None,
+        })
+        .await?;
+    let source = temporary.0.join("source");
+    std::fs::create_dir(&source)?;
+    std::fs::write(source.join("large.bin"), vec![42_u8; 4 * 1024 * 1024])?;
+    let worker = tokio::spawn({
+        let daemon = daemon.clone();
+        async move {
+            daemon
+                .process(DaemonRequest::CreateSnapshot {
+                    sources: vec![source],
+                    tags: Vec::new(),
+                    excludes: Vec::new(),
+                })
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        daemon.process(DaemonRequest::GetStatus),
+    )
+    .await??;
+    assert!(matches!(status, DaemonResponse::Status(_)));
+    let created = worker.await??;
+    assert!(matches!(created, DaemonResponse::SnapshotCreated(_)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unlock_tries_every_matching_hardware_biometric_and_recovery_slot() -> TestResult {
+    let temporary = TestDir::new()?;
+    let repo_path = temporary.0.join("repo");
+    let descriptor = descriptor(&repo_path)?;
+    let repository = Repository::create(descriptor.clone(), None)?;
+    repository.initialize_layout().await?;
+    let mut unlocked = Header::initialize(FrameCipher::Aes256Gcm, b"password", "Primary", FAST)?;
+    for credential_id in [b"bad".as_slice(), b"good".as_slice()] {
+        unlocked.add_slot(NewSlot {
+            label: "Security key",
+            costs: FAST,
+            input: SlotInput::Fido2 {
+                secret: &[7_u8; 32],
+                credential_id,
+                rp_id: "dolmen.local",
+                require_pin: false,
+            },
+        })?;
+    }
+    let wrong_recovery = RecoveryKit::from_key([1_u8; 16], &[1_u8; 32])?;
+    let recovery = RecoveryKit::from_key([2_u8; 16], &[2_u8; 32])?;
+    unlocked.add_slot(NewSlot {
+        label: "Wrong recovery",
+        costs: FAST,
+        input: SlotInput::Recovery(wrong_recovery.recovery_key().as_slice()),
+    })?;
+    unlocked.add_slot(NewSlot {
+        label: "Correct recovery",
+        costs: FAST,
+        input: SlotInput::Recovery(recovery.recovery_key().as_slice()),
+    })?;
+    unlocked.add_slot(NewSlot {
+        label: "Other device",
+        costs: FAST,
+        input: SlotInput::Device(&[4_u8; 32]),
+    })?;
+    let biometric_id = unlocked.add_slot(NewSlot {
+        label: "This device",
+        costs: FAST,
+        input: SlotInput::Device(&[5_u8; 32]),
+    })?;
+    repository.write_header(&unlocked.header.encode()?).await?;
+    let device = Arc::new(MemoryDevice::new());
+    device.seal(&unlocked.header.repo_uuid, biometric_id, &[5_u8; 32])?;
+    let daemon = Daemon::with_providers(Arc::new(SequenceFido2), device).await?;
+    for (method, secret) in [
+        (UnlockMethod::Yubikey, None),
+        (UnlockMethod::Biometric, None),
+        (UnlockMethod::Recovery, Some(Secret::new(recovery.svg()?))),
+    ] {
+        let response = daemon
+            .process(DaemonRequest::UnlockRepo {
+                descriptor: Some(descriptor.clone()),
+                method,
+                slot_id: None,
+                secret,
+                cloud: None,
+            })
+            .await?;
+        assert!(matches!(response, DaemonResponse::Ok));
+        daemon
+            .process(DaemonRequest::LockRepo { hard: true })
+            .await?;
+    }
     Ok(())
 }

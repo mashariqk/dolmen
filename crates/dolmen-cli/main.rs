@@ -42,6 +42,8 @@ enum Command {
     Unlock {
         #[arg(long, value_enum, default_value = "auto")]
         method: UnlockMethodArg,
+        #[arg(long)]
+        recovery_file: Option<PathBuf>,
     },
     Lock {
         #[arg(long)]
@@ -70,10 +72,18 @@ enum Command {
         snapshot_id: Option<String>,
         #[arg(long)]
         mountpoint: PathBuf,
-        #[arg(long, value_enum, default_value = "nfs3")]
+        #[arg(long, value_enum, default_value = "auto")]
         driver: MountArg,
         #[arg(long)]
+        metadata_only: bool,
+        #[arg(long)]
         foreground: bool,
+    },
+    MountStatus,
+    MountMode {
+        id: String,
+        #[arg(value_enum)]
+        mode: MountModeArg,
     },
     Unmount {
         #[arg(long)]
@@ -180,9 +190,17 @@ enum OpenArg {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum MountArg {
+    Auto,
+    Webdav,
     Nfs3,
     Fuse,
     Winfsp,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum MountModeArg {
+    SmartOnDemand,
+    MetadataOnly,
 }
 
 #[derive(Debug, Error)]
@@ -270,7 +288,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 _ => Err(unexpected()),
             }
         }
-        Command::Unlock { method } => {
+        Command::Unlock {
+            method,
+            recovery_file,
+        } => {
             let descriptor = cli
                 .repo
                 .as_deref()
@@ -281,7 +302,11 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             let secret = match method {
                 UnlockMethod::Yubikey => None,
                 UnlockMethod::Biometric => None,
-                UnlockMethod::Recovery => Some(read_secret(cli.secret_stdin, "Recovery code: ")?),
+                UnlockMethod::Recovery => Some(if let Some(path) = recovery_file {
+                    Zeroizing::new(std::fs::read_to_string(path)?)
+                } else {
+                    read_secret(cli.secret_stdin, "Recovery code: ")?
+                }),
                 UnlockMethod::Password => Some(read_secret(cli.secret_stdin, "Master password: ")?),
                 UnlockMethod::Auto => {
                     let status = client
@@ -402,24 +427,93 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             snapshot_id,
             mountpoint,
             driver,
+            metadata_only,
             foreground,
         } => {
-            checked(
+            let mountpoint_for_unmount = mountpoint.clone();
+            let response = checked(
                 client
                     .request(&DaemonRequest::MountRepo {
                         snapshot_id,
                         mountpoint,
                         driver: match driver {
+                            MountArg::Auto => MountDriver::Auto,
+                            MountArg::Webdav => MountDriver::WebDav,
                             MountArg::Nfs3 => MountDriver::Nfs3,
                             MountArg::Fuse => MountDriver::Fuse,
                             MountArg::Winfsp => MountDriver::WinFsp,
+                        },
+                        hydration: if metadata_only {
+                            MountHydrationMode::MetadataOnly
+                        } else {
+                            MountHydrationMode::SmartOnDemand
                         },
                         foreground,
                     })
                     .await
                     .map_err(protocol)?,
             )?;
-            output.emit(&serde_json::json!({"mounted": true}), "Mounted read-only.")
+            let result = match response {
+                DaemonResponse::Mount(info) => {
+                    let text = format!("Mounted {} at {}.", info.mountpoint.display(), info.url);
+                    output.emit(&info, &text)
+                }
+                _ => Err(unexpected()),
+            };
+            if foreground {
+                tokio::signal::ctrl_c().await?;
+                checked(
+                    client
+                        .request(&DaemonRequest::UnmountRepo {
+                            mountpoint: mountpoint_for_unmount,
+                        })
+                        .await
+                        .map_err(protocol)?,
+                )?;
+            }
+            result
+        }
+        Command::MountStatus => {
+            match checked(
+                client
+                    .request(&DaemonRequest::ListMounts)
+                    .await
+                    .map_err(protocol)?,
+            )? {
+                DaemonResponse::Mounts(mounts) => {
+                    let human = mounts
+                        .iter()
+                        .map(|mount| {
+                            format!(
+                                "{}\t{:?}\t{:?}\t{}\t{}",
+                                mount.id,
+                                mount.driver,
+                                mount.hydration,
+                                mount.mountpoint.display(),
+                                mount.url
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    output.emit(&mounts, &human)
+                }
+                _ => Err(unexpected()),
+            }
+        }
+        Command::MountMode { id, mode } => {
+            let hydration = match mode {
+                MountModeArg::SmartOnDemand => MountHydrationMode::SmartOnDemand,
+                MountModeArg::MetadataOnly => MountHydrationMode::MetadataOnly,
+            };
+            match checked(
+                client
+                    .request(&DaemonRequest::SetMountHydration { id, hydration })
+                    .await
+                    .map_err(protocol)?,
+            )? {
+                DaemonResponse::Mount(info) => output.emit(&info, "Mount hydration updated."),
+                _ => Err(unexpected()),
+            }
         }
         Command::Unmount { mountpoint } => {
             checked(
@@ -536,14 +630,14 @@ async fn slot_command(
             _ => Err(unexpected()),
         },
         SlotCommand::AddYubikey { label, require_pin } => {
-            let human = human_proof(client, None).await?;
+            let human = human_proof(client, None, stdin).await?;
             match checked(client.request(&DaemonRequest::EnrollFido2Slot { label, require_pin, human }).await.map_err(protocol)?)? {
                 DaemonResponse::SlotAdded { id } => output.emit(&serde_json::json!({"slot_id": id}), &format!("Enrolled security key as slot {id}. Enroll a separate off-site backup key too.")),
                 _ => Err(unexpected()),
             }
         }
         SlotCommand::AddBiometric { label } => {
-            let human = human_proof(client, None).await?;
+            let human = human_proof(client, None, stdin).await?;
             match checked(
                 client
                     .request(&DaemonRequest::EnrollBiometricSlot { label, human })
@@ -558,7 +652,7 @@ async fn slot_command(
             }
         }
         SlotCommand::AddRecovery { output: path } => {
-            let human = human_proof(client, None).await?;
+            let human = human_proof(client, None, stdin).await?;
             match checked(client.request(&DaemonRequest::EnrollRecoverySlot { output: path, human }).await.map_err(protocol)?)? {
                 DaemonResponse::SlotAdded { id } => output.emit(&serde_json::json!({"slot_id": id}), &format!("Created offline recovery slot {id}. Store the kit offline in two separate locations.")),
                 _ => Err(unexpected()),
@@ -570,7 +664,7 @@ async fn slot_command(
                 .iter()
                 .find(|slot| slot.kind == SlotKind::MasterPassword)
                 .ok_or_else(|| CliError::Usage("No master password slot is enrolled".to_owned()))?;
-            let human = human_proof(client, Some(slot.id)).await?;
+            let human = human_proof(client, Some(slot.id), stdin).await?;
             let new_password = read_new_secret(
                 stdin,
                 "New master password: ",
@@ -602,6 +696,7 @@ async fn slot_command(
                     .filter(|candidate| candidate.id != target.id)
                     .find(|candidate| candidate.kind.is_human())
                     .map(|candidate| candidate.id),
+                stdin,
             )
             .await?;
             checked(
@@ -646,23 +741,25 @@ async fn snapshot_command(
             } else {
                 None
             };
-            let (response, events) = client
-                .request_with_progress(&DaemonRequest::CreateSnapshot {
-                    sources,
-                    tags: tag,
-                    excludes: exclude,
-                })
+            let response = client
+                .request_with_progress(
+                    &DaemonRequest::CreateSnapshot {
+                        sources,
+                        tags: tag,
+                        excludes: exclude,
+                    },
+                    |event| {
+                        if let Some(bar) = &progress {
+                            if let Some(total) = event.total {
+                                bar.set_length(total);
+                            }
+                            bar.set_position(event.completed);
+                            bar.set_message(event.phase);
+                        }
+                    },
+                )
                 .await
                 .map_err(protocol)?;
-            for event in events {
-                if let Some(bar) = &progress {
-                    if let Some(total) = event.total {
-                        bar.set_length(total);
-                    }
-                    bar.set_position(event.completed);
-                    bar.set_message(event.phase);
-                }
-            }
             if let Some(bar) = &progress {
                 bar.finish_and_clear();
             }
@@ -712,12 +809,12 @@ async fn snapshot_command(
         )? {
             DaemonResponse::Snapshot(manifest) => {
                 let files = manifest
-                    .files
+                    .entries
                     .iter()
                     .filter(|file| {
-                        subpath
-                            .as_ref()
-                            .is_none_or(|path| file.path.starts_with(path))
+                        subpath.as_ref().is_none_or(|path| {
+                            file.path == *path || file.path.starts_with(&format!("{path}/"))
+                        })
                     })
                     .collect::<Vec<_>>();
                 let human = files
@@ -738,6 +835,7 @@ async fn snapshot_command(
 async fn human_proof(
     client: &mut DaemonClient,
     preferred: Option<u8>,
+    stdin: bool,
 ) -> Result<HumanProof, CliError> {
     let slots = slots(client).await?;
     let slot = preferred
@@ -766,7 +864,7 @@ async fn human_proof(
         Ok(HumanProof {
             slot_id: slot.id,
             secret: Some(Secret::new(
-                read_secret(false, "Confirm master password: ")?.to_string(),
+                read_secret(stdin, "Confirm master password: ")?.to_string(),
             )),
         })
     } else {
@@ -930,11 +1028,21 @@ fn format_status(status: &DaemonStatus) -> String {
 }
 
 fn format_home(path: &str) -> String {
-    std::env::var_os("HOME")
-        .and_then(|home| {
-            let home = home.to_string_lossy().into_owned();
-            path.strip_prefix(&home).map(|suffix| format!("~{suffix}"))
-        })
+    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+        return path.to_owned();
+    };
+    let home = home.to_string_lossy().into_owned();
+    if path == home {
+        return "~".to_owned();
+    }
+    let separator = if home.ends_with('/') || home.ends_with('\\') {
+        ""
+    } else {
+        std::path::MAIN_SEPARATOR_STR
+    };
+    let prefix = format!("{home}{separator}");
+    path.strip_prefix(&prefix)
+        .map(|suffix| format!("~/{suffix}"))
         .unwrap_or_else(|| path.to_owned())
 }
 
@@ -956,6 +1064,7 @@ fn unlock_method(value: UnlockMethodArg) -> UnlockMethod {
 }
 
 fn open_player(open: OpenArg, url: &str) -> Result<(), CliError> {
+    validate_loopback_url(url)?;
     let mut command = match open {
         OpenArg::Vlc => std::process::Command::new("vlc"),
         OpenArg::Iina => std::process::Command::new("iina"),
@@ -968,6 +1077,24 @@ fn open_player(open: OpenArg, url: &str) -> Result<(), CliError> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     drop(command.spawn()?);
+    Ok(())
+}
+
+fn validate_loopback_url(url: &str) -> Result<(), CliError> {
+    let remainder = url
+        .strip_prefix("http://127.0.0.1:")
+        .ok_or_else(|| CliError::Usage("Only loopback media URLs can be opened".to_owned()))?;
+    let (port, path) = remainder
+        .split_once('/')
+        .ok_or_else(|| CliError::Usage("Media URL is missing its capability path".to_owned()))?;
+    port.parse::<u16>()
+        .map_err(|_| CliError::Usage("Media URL has an invalid port".to_owned()))?;
+    if path.is_empty()
+        || path.chars().any(char::is_whitespace)
+        || (!path.starts_with("stream/") && !path.starts_with("dav/"))
+    {
+        return Err(CliError::Usage("Media URL has an invalid path".to_owned()));
+    }
     Ok(())
 }
 

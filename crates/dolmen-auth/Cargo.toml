@@ -6,6 +6,7 @@ rust-version.workspace = true
 license-file.workspace = true
 repository.workspace = true
 description = "Human and device credential providers for Dolmen"
+include = ["src/**", "tests/**", "Cargo.toml", "LICENSE", "LICENSE-APACHE", "NOTICE"]
 
 [features]
 default = []

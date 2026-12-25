@@ -6,13 +6,13 @@ use std::sync::Arc;
 
 use dolmen_crypto::UnlockedHeader;
 use dolmen_format::{
-    ChunkCodec, DATA_AEAD_CONTEXT, FormatError, META_AEAD_CONTEXT, Pack, PackBuilder, PackKind,
-    PlainChunk, PreparedChunk, StorageProfile, pack_path, random_id,
+    ChunkCodec, DATA_AEAD_CONTEXT, FormatError, Pack, PackBuilder, PackKind, PlainChunk,
+    PreparedChunk, StorageProfile, pack_path, random_id,
 };
 use zeroize::Zeroizing;
 
 use crate::error::{Result, StorageError};
-use crate::manifest::SnapshotManifest;
+use crate::manifest::{envelope_from_manifest, seal_manifest_packs};
 use crate::reader::RepositoryReader;
 use crate::transport::Repository;
 
@@ -37,7 +37,9 @@ pub async fn compact_packs(
     unlocked: &UnlockedHeader,
     options: CompactOptions,
 ) -> Result<CompactReport> {
-    if options.max_dead_ratio_milli > 1000 {
+    if options.max_dead_ratio_milli > 1000
+        || options.purge_epoch == Some(unlocked.keyring().active_epoch())
+    {
         return Err(StorageError::InvalidRequest);
     }
     let reader = RepositoryReader::new(
@@ -109,7 +111,7 @@ pub async fn compact_packs(
             }
         }
     }
-    if options.dry_run || candidates.is_empty() {
+    if options.dry_run || (candidates.is_empty() && options.purge_epoch.is_none()) {
         return Ok(CompactReport {
             candidate_packs: u64::try_from(candidates.len()).unwrap_or(u64::MAX),
             rewritten_packs: 0,
@@ -132,7 +134,9 @@ pub async fn compact_packs(
         let old_key = unlocked
             .keyring()
             .derive_subkey(pack.metadata.epoch, DATA_AEAD_CONTEXT)?;
-        let target_epoch = options.purge_epoch.unwrap_or(pack.metadata.epoch);
+        let target_epoch = options
+            .purge_epoch
+            .map_or(pack.metadata.epoch, |_| unlocked.keyring().active_epoch());
         for entry in &pack.metadata.footer.entries {
             if !live_ids.contains(&entry.chunk_id) {
                 continue;
@@ -205,12 +209,12 @@ pub async fn compact_packs(
         }
     }
     for (index, (_, manifest)) in manifests.iter().enumerate() {
-        if manifest
+        let extents_touched = manifest
             .files
             .iter()
             .flat_map(|file| &file.extents)
-            .any(|extent| rewritten.contains_key(&(extent.pack_path.clone(), extent.chunk_id)))
-        {
+            .any(|extent| rewritten.contains_key(&(extent.pack_path.clone(), extent.chunk_id)));
+        if extents_touched || options.purge_epoch == Some(manifest.epoch) {
             touched.insert(index);
         }
     }
@@ -237,11 +241,33 @@ pub async fn compact_packs(
             .generation
             .checked_add(1)
             .ok_or(StorageError::InvalidRequest)?;
-        let metadata = seal_manifest(manifest, unlocked)?;
-        repository.write_pack(&metadata).await?;
-        superseded_manifests.push(old_manifest_path.clone());
-        *old_manifest_path = metadata.path;
-        rewritten_packs += 1;
+        if options.purge_epoch.is_some() {
+            manifest.epoch = unlocked.keyring().active_epoch();
+        }
+        let metadata = seal_manifest_packs(manifest, unlocked, repository.descriptor().profile)?;
+        let new_manifest_path = metadata
+            .last()
+            .map(|pack| pack.path.clone())
+            .ok_or(StorageError::Integrity)?;
+        for pack in &metadata {
+            repository.write_pack(pack).await?;
+            rewritten_packs += 1;
+        }
+        let superseded_parts = manifest.metadata_parts.clone();
+        manifest.metadata_parts = metadata.iter().map(|pack| pack.path.clone()).collect();
+        superseded_manifests.extend(superseded_parts);
+        *old_manifest_path = new_manifest_path.clone();
+        let catalog_path = dolmen_format::catalog_path(&manifest.id)?;
+        let mut envelope = if repository.exists(&catalog_path).await? {
+            reader.load_envelope(&catalog_path).await?
+        } else {
+            envelope_from_manifest(manifest, new_manifest_path.clone())
+        };
+        envelope.generation = manifest.generation;
+        envelope.epoch = manifest.epoch;
+        envelope.manifest_path = new_manifest_path;
+        let sealed = dolmen_format::seal_envelope(&envelope, unlocked.keyring(), cipher)?;
+        repository.write_object(&sealed.path, &sealed.bytes).await?;
     }
     for old_manifest_path in superseded_manifests {
         repository.delete(&old_manifest_path).await?;
@@ -255,34 +281,4 @@ pub async fn compact_packs(
         reclaimed_packs: u64::try_from(candidates.len()).unwrap_or(u64::MAX),
         dry_run: false,
     })
-}
-
-fn seal_manifest(
-    manifest: &SnapshotManifest,
-    unlocked: &UnlockedHeader,
-) -> Result<dolmen_format::SealedPack> {
-    let serialized = Zeroizing::new(postcard::to_stdvec(manifest)?);
-    let chunk_key = unlocked
-        .keyring()
-        .derive_subkey(manifest.epoch, "dolmen.v1.chunk-id-mac")?;
-    let id = *blake3::keyed_hash(&chunk_key, &serialized).as_bytes();
-    let prepared = PreparedChunk::prepare(
-        PlainChunk {
-            id,
-            plaintext: serialized,
-        },
-        false,
-    )?;
-    let meta_key = unlocked
-        .keyring()
-        .derive_subkey(manifest.epoch, META_AEAD_CONTEXT)?;
-    let mut builder = PackBuilder::new(
-        PackKind::Metadata,
-        StorageProfile::SyncFolder,
-        manifest.epoch,
-        unlocked.header.cipher,
-        *meta_key,
-    )?;
-    builder.add_chunk(&prepared)?;
-    Ok(builder.finish()?)
 }

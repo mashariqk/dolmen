@@ -105,25 +105,26 @@ impl DaemonClient {
     }
 
     pub async fn request(&mut self, request: &DaemonRequest) -> Result<DaemonResponse> {
-        let (response, _) = self.request_with_progress(request).await?;
-        Ok(response)
+        self.request_with_progress(request, |_| {}).await
     }
 
-    pub async fn request_with_progress(
+    pub async fn request_with_progress<F>(
         &mut self,
         request: &DaemonRequest,
-    ) -> Result<(DaemonResponse, Vec<ProgressEvent>)> {
+        mut on_progress: F,
+    ) -> Result<DaemonResponse>
+    where
+        F: FnMut(ProgressEvent) + Send,
+    {
         self.wire.send(request).await?;
-        let mut events = Vec::new();
-        for _ in 0..10_000 {
+        loop {
             let response: DaemonResponse = self.wire.receive().await?;
             if let DaemonResponse::Progress(event) = response {
-                events.push(event);
+                on_progress(event);
             } else {
-                return Ok((response, events));
+                return Ok(response);
             }
         }
-        Err(DaemonError::Protocol)
     }
 }
 
@@ -152,7 +153,7 @@ pub struct IpcListener {
 #[cfg(windows)]
 pub struct IpcListener {
     paths: RuntimePaths,
-    first: bool,
+    next: Option<tokio::net::windows::named_pipe::NamedPipeServer>,
 }
 
 impl IpcListener {
@@ -177,7 +178,11 @@ impl IpcListener {
         }
         #[cfg(windows)]
         {
-            Ok(Self { paths, first: true })
+            let next = create_pipe(&paths, true)?;
+            Ok(Self {
+                paths,
+                next: Some(next),
+            })
         }
     }
 
@@ -193,16 +198,24 @@ impl IpcListener {
         }
         #[cfg(windows)]
         {
-            let mut options = tokio::net::windows::named_pipe::ServerOptions::new();
-            options
-                .first_pipe_instance(self.first)
-                .reject_remote_clients(true);
-            let server = options.create(&self.paths.endpoint)?;
-            self.first = false;
+            let server = self.next.take().ok_or(DaemonError::Protocol)?;
+            self.next = Some(create_pipe(&self.paths, false)?);
             server.connect().await?;
             Ok(Box::new(server))
         }
     }
+}
+
+#[cfg(windows)]
+fn create_pipe(
+    paths: &RuntimePaths,
+    first: bool,
+) -> Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    let mut options = tokio::net::windows::named_pipe::ServerOptions::new();
+    options
+        .first_pipe_instance(first)
+        .reject_remote_clients(true);
+    Ok(options.create(&paths.endpoint)?)
 }
 
 async fn client_handshake(mut stream: BoxedIo, cookie: &[u8]) -> Result<Wire> {
@@ -366,6 +379,11 @@ fn spawn_daemon() -> Result<()> {
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0000_0008);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
     }
     let child = command.spawn()?;
     drop(child);

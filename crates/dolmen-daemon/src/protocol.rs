@@ -5,9 +5,9 @@ use std::path::PathBuf;
 
 use dolmen_auth::UnlockOrigin;
 use dolmen_crypto::{FrameCipher, SlotKind};
-use dolmen_format::StorageProfile;
-use dolmen_storage::{RepositoryDescriptor, SnapshotManifest, SnapshotReport, SnapshotSummary};
-use dolmen_stream::MountDriver;
+use dolmen_format::{FileEnvelopeEntry, SnapshotEnvelope, StorageProfile};
+use dolmen_storage::{RepositoryDescriptor, SnapshotReport, SnapshotSummary};
+use dolmen_stream::{MountDriver, MountHydrationMode};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -127,6 +127,10 @@ pub enum DaemonRequest {
     InspectSnapshot {
         snapshot_id: String,
     },
+    InspectSnapshotFile {
+        snapshot_id: String,
+        path: String,
+    },
     RestoreSnapshot {
         snapshot_id: String,
         target: PathBuf,
@@ -140,11 +144,18 @@ pub enum DaemonRequest {
     StopMediaStream {
         stream_id: String,
     },
+    ListStreams,
     MountRepo {
         snapshot_id: Option<String>,
         mountpoint: PathBuf,
         driver: MountDriver,
+        hydration: MountHydrationMode,
         foreground: bool,
+    },
+    ListMounts,
+    SetMountHydration {
+        id: String,
+        hydration: MountHydrationMode,
     },
     UnmountRepo {
         mountpoint: PathBuf,
@@ -210,6 +221,16 @@ pub struct StreamInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MountInfo {
+    pub id: String,
+    pub mountpoint: PathBuf,
+    pub snapshot_id: Option<String>,
+    pub driver: MountDriver,
+    pub hydration: MountHydrationMode,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerificationInfo {
     pub snapshots: u64,
     pub files: u64,
@@ -249,11 +270,15 @@ pub enum DaemonResponse {
     },
     Snapshots(Vec<SnapshotSummary>),
     SnapshotCreated(SnapshotReport),
-    Snapshot(Box<SnapshotManifest>),
+    Snapshot(Box<SnapshotEnvelope>),
+    SnapshotFile(Box<FileEnvelopeEntry>),
     Restored {
         files: u64,
     },
     Stream(StreamInfo),
+    Streams(Vec<StreamInfo>),
+    Mount(MountInfo),
+    Mounts(Vec<MountInfo>),
     Stopped,
     Verified(VerificationInfo),
     Compacted(CompactionInfo),

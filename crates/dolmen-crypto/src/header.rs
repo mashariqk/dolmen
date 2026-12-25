@@ -292,7 +292,14 @@ impl Header {
             let raw = bytes
                 .get(offset..offset + SLOT_SIZE)
                 .ok_or(CryptoError::Format)?;
-            slots.push(decode_descriptor(raw)?);
+            let descriptor = decode_descriptor(raw)?;
+            if slots
+                .iter()
+                .any(|slot: &SlotDescriptor| slot.id == descriptor.id)
+            {
+                return Err(CryptoError::Format);
+            }
+            slots.push(descriptor);
         }
         let mut tail = Reader::at(bytes, PAYLOAD_LEN_OFFSET);
         let payload_len = usize::try_from(tail.u32()?).map_err(|_| CryptoError::Format)?;
@@ -327,6 +334,10 @@ impl Header {
             || self.slots.len() > MAX_SLOTS
             || !(16..=MAX_PAYLOAD_SIZE).contains(&self.payload_ciphertext.len())
         {
+            return Err(CryptoError::Format);
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        if self.slots.iter().any(|slot| !ids.insert(slot.id)) {
             return Err(CryptoError::Format);
         }
         let mut bytes = vec![0_u8; HEADER_SIZE];
@@ -385,14 +396,30 @@ impl Header {
         }
         let mut payload_key = Zeroizing::new([0_u8; 32]);
         payload_key.as_mut_slice().copy_from_slice(&plaintext);
-        let payload_aad = payload_aad(self);
-        let payload = open_header_payload(
+        let payload_aad = payload_aad(self)?;
+        let (payload, legacy) = match open_header_payload(
             &payload_key,
             &self.payload_nonce,
             &payload_aad,
             &self.payload_ciphertext,
-        )?;
-        let keyring = decode_keyring(&payload)?;
+        ) {
+            Ok(payload) => (payload, false),
+            Err(_) => {
+                let legacy_aad = legacy_payload_aad(self);
+                let payload = open_header_payload(
+                    &payload_key,
+                    &self.payload_nonce,
+                    &legacy_aad,
+                    &self.payload_ciphertext,
+                )?;
+                (payload, true)
+            }
+        };
+        let keyring = if legacy {
+            decode_legacy_keyring(&payload)?
+        } else {
+            decode_keyring(&payload)?
+        };
         if keyring.active_epoch != self.active_epoch {
             return Err(CryptoError::AuthenticationFailed);
         }
@@ -443,6 +470,16 @@ impl UnlockedHeader {
         new_password: &[u8],
         costs: KdfCosts,
     ) -> Result<()> {
+        self.rotate_password_with_epoch(slot_id, new_password, costs, false)
+    }
+
+    pub fn rotate_password_with_epoch(
+        &mut self,
+        slot_id: u8,
+        new_password: &[u8],
+        costs: KdfCosts,
+        advance_epoch: bool,
+    ) -> Result<()> {
         if new_password.is_empty() {
             return Err(CryptoError::Format);
         }
@@ -457,6 +494,9 @@ impl UnlockedHeader {
         }
         let label = existing.label.clone();
         let next = self.next_epoch()?;
+        if advance_epoch && self.header.slots.len() == 1 {
+            self.payload_key = Zeroizing::new(random_array::<32>()?);
+        }
         let replacement = create_descriptor(
             slot_id,
             next,
@@ -473,6 +513,9 @@ impl UnlockedHeader {
             .find(|slot| slot.id == slot_id)
             .ok_or(CryptoError::SlotNotFound)?;
         *slot = replacement;
+        if advance_epoch {
+            self.keyring.advance()?;
+        }
         self.reseal_at(next)
     }
 
@@ -504,6 +547,17 @@ impl UnlockedHeader {
         let next = self.next_epoch()?;
         self.reseal_at(next)?;
         Ok(epoch)
+    }
+
+    pub fn remove_epoch(&mut self, purged_epoch: u32) -> Result<()> {
+        if purged_epoch == self.keyring.active_epoch {
+            return Err(CryptoError::ActiveEpoch);
+        }
+        let next = self.next_epoch()?;
+        if self.keyring.epochs.remove(&purged_epoch).is_none() {
+            return Err(CryptoError::SlotNotFound);
+        }
+        self.reseal_at(next)
     }
 
     pub fn to_locked_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
@@ -545,7 +599,7 @@ impl UnlockedHeader {
         self.header.active_epoch = self.keyring.active_epoch;
         self.header.payload_nonce = random_array::<12>()?;
         let plaintext = encode_keyring(&self.keyring)?;
-        let aad = payload_aad(&self.header);
+        let aad = payload_aad(&self.header)?;
         let ciphertext = seal_header_payload(
             &self.payload_key,
             &self.header.payload_nonce,
@@ -703,7 +757,23 @@ fn slot_aad(header: &Header, slot: &SlotDescriptor) -> Vec<u8> {
     aad
 }
 
-fn payload_aad(header: &Header) -> Vec<u8> {
+fn payload_aad(header: &Header) -> Result<Vec<u8>> {
+    let mut slots = blake3::Hasher::new();
+    for slot in &header.slots {
+        slots.update(&encode_descriptor(slot)?);
+    }
+    let mut aad = Vec::with_capacity(PAYLOAD_AAD_DOMAIN.len() + 16 + 8 + 64);
+    aad.extend_from_slice(PAYLOAD_AAD_DOMAIN);
+    aad.push(VERSION);
+    aad.push(header.cipher as u8);
+    aad.extend_from_slice(&header.repo_uuid);
+    aad.extend_from_slice(&header.header_epoch.to_le_bytes());
+    aad.extend_from_slice(&header.active_epoch.to_le_bytes());
+    aad.extend_from_slice(slots.finalize().as_bytes());
+    Ok(aad)
+}
+
+fn legacy_payload_aad(header: &Header) -> Vec<u8> {
     let mut aad = Vec::with_capacity(PAYLOAD_AAD_DOMAIN.len() + 16 + 8);
     aad.extend_from_slice(PAYLOAD_AAD_DOMAIN);
     aad.extend_from_slice(&header.repo_uuid);
@@ -716,7 +786,7 @@ fn encode_keyring(keyring: &EpochKeyring) -> Result<Zeroizing<Vec<u8>>> {
         return Err(CryptoError::Limit);
     }
     let mut bytes = Zeroizing::new(Vec::new());
-    bytes.extend_from_slice(b"DLMNKEY1");
+    bytes.extend_from_slice(b"DLMNKEY2");
     bytes.extend_from_slice(&keyring.active_epoch.to_le_bytes());
     let count = u16::try_from(keyring.epochs.len()).map_err(|_| CryptoError::Limit)?;
     bytes.extend_from_slice(&count.to_le_bytes());
@@ -728,7 +798,15 @@ fn encode_keyring(keyring: &EpochKeyring) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 fn decode_keyring(bytes: &[u8]) -> Result<EpochKeyring> {
-    if bytes.get(..8) != Some(b"DLMNKEY1".as_slice()) {
+    decode_keyring_with_magic(bytes, b"DLMNKEY2")
+}
+
+fn decode_legacy_keyring(bytes: &[u8]) -> Result<EpochKeyring> {
+    decode_keyring_with_magic(bytes, b"DLMNKEY1")
+}
+
+fn decode_keyring_with_magic(bytes: &[u8], magic: &[u8; 8]) -> Result<EpochKeyring> {
+    if bytes.get(..8) != Some(magic.as_slice()) {
         return Err(CryptoError::Format);
     }
     let mut reader = Reader::at(bytes, 8);

@@ -12,102 +12,89 @@
 </head>
 <body>
   <svg class="symbol-defs" aria-hidden="true">
-    <symbol id="dolmen-logo-symbol" viewBox="0 0 64 64">
-      <path d="M8 7h48v11H8zM13 18h13v39H13zM38 18h13v39H38z" fill="currentColor"/>
-      <path d="M26 48h12v9H26z" fill="currentColor" opacity=".45"/>
-    </symbol>
-    <symbol id="shield-symbol" viewBox="0 0 24 24">
-      <path d="M12 2 20 5v6c0 5-3.4 9.2-8 11-4.6-1.8-8-6-8-11V5z" fill="none" stroke="currentColor" stroke-width="1.8"/>
-    </symbol>
+    <symbol id="dolmen-logo-symbol" viewBox="0 0 64 64"><path d="M8 7h48v11H8zM13 18h13v39H13zM38 18h13v39H38z" fill="currentColor"/><path d="M26 48h12v9H26z" fill="currentColor" opacity=".45"/></symbol>
+    <symbol id="overview-symbol" viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+    <symbol id="snapshots-symbol" viewBox="0 0 24 24"><path d="M5 7h14v13H5zM8 7V4h8v3M8 12h8M8 16h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+    <symbol id="drive-symbol" viewBox="0 0 24 24"><path d="M4 8h16v10H4zM4 8l2-4h12l2 4M7 14h10M9 18h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="security-symbol" viewBox="0 0 24 24"><path d="M12 2 20 5v6c0 5-3.4 9.2-8 11-4.6-1.8-8-6-8-11V5z" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m8.5 12 2.2 2.2 4.8-5" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+    <symbol id="lock-symbol" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 10V7a4 4 0 0 1 8 0v3" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+    <symbol id="folder-symbol" viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v11H3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+    <symbol id="file-symbol" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6M9 16h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+    <symbol id="play-symbol" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+    <symbol id="stop-symbol" viewBox="0 0 24 24"><path d="M7 7h10v10H7z" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+    <symbol id="restore-symbol" viewBox="0 0 24 24"><path d="M5 8a8 8 0 1 1 1 10M5 3v5h5M12 8v5l3 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   </svg>
 
   <div id="app">
     <aside id="sidebar" aria-label="Main navigation">
-      <div class="brand">
-        <svg class="brand-mark" aria-hidden="true"><use href="#dolmen-logo-symbol"/></svg>
-        <div class="brand-copy"><strong>Dolmen</strong><span>Private cloud backup</span></div>
-        <button id="sidebar-toggle" class="icon-button" title="Toggle sidebar" aria-label="Toggle sidebar">⌘\</button>
-      </div>
+      <div class="brand"><svg class="brand-mark" aria-hidden="true"><use href="#dolmen-logo-symbol"/></svg><div class="brand-copy"><strong>Dolmen</strong><span>Private cloud backup</span></div><button id="sidebar-toggle" class="icon-button" title="Toggle sidebar" aria-label="Toggle sidebar">⌘\</button></div>
       <label class="field-label" for="repository-select">Repository</label>
       <select id="repository-select" aria-label="Active repository"></select>
       <button id="new-repository" class="secondary full-width">New repository</button>
       <nav>
-        <button class="nav-item active" data-view="overview"><span>Overview</span><span id="overview-count" class="count-pill">0</span></button>
-        <button class="nav-item" data-view="snapshots"><span>Snapshots</span><span id="snapshot-count" class="count-pill">0</span></button>
-        <button class="nav-item" data-view="security"><span>Security &amp; devices</span></button>
+        <button class="nav-item active" data-view="overview"><svg class="nav-icon" aria-hidden="true"><use href="#overview-symbol"/></svg><span>Overview</span><span id="overview-count" class="count-pill">0</span></button>
+        <button class="nav-item" data-view="snapshots"><svg class="nav-icon" aria-hidden="true"><use href="#snapshots-symbol"/></svg><span>Snapshots</span><span id="snapshot-count" class="count-pill">0</span></button>
+        <button class="nav-item" data-view="drive"><svg class="nav-icon" aria-hidden="true"><use href="#drive-symbol"/></svg><span>Shared drive</span><span id="mount-count" class="count-pill">0</span></button>
+        <button class="nav-item" data-view="security"><svg class="nav-icon" aria-hidden="true"><use href="#security-symbol"/></svg><span>Security &amp; devices</span></button>
       </nav>
-      <div class="sidebar-bottom">
-        <svg class="security-icon" aria-hidden="true"><use href="#shield-symbol"/></svg>
-        <span id="daemon-label">Background service ready</span>
-        <button id="lock-button" class="secondary full-width" hidden>Lock</button>
-      </div>
+      <div class="sidebar-bottom"><span id="daemon-label">Background service ready</span><button id="lock-button" class="secondary full-width" hidden><svg class="nav-icon" aria-hidden="true"><use href="#lock-symbol"/></svg><span class="lock-label">Lock</span></button></div>
     </aside>
 
     <main id="list-pane">
-      <header class="pane-header">
-        <div><p class="eyebrow">Protected archive</p><h1 id="list-title">Snapshots</h1></div>
-        <button id="new-snapshot" class="primary">New snapshot</button>
-      </header>
-      <div id="browser-tools">
-        <label class="search-box"><span class="sr-only">Search snapshots</span><input id="snapshot-search" type="search" placeholder="Search tags or dates" autocomplete="off"></label>
-        <div id="list-summary">No snapshots yet</div>
-      </div>
+      <header class="pane-header"><div><p class="eyebrow">Protected archive</p><h1 id="list-title">Overview</h1></div><button id="new-snapshot" class="primary">New snapshot</button></header>
+      <div id="browser-tools"><label class="search-box"><span class="sr-only">Search snapshots</span><input id="snapshot-search" type="search" placeholder="Search tags or dates" autocomplete="off"></label><div id="list-summary">No snapshots yet</div></div>
       <div id="snapshot-list" class="item-list" role="list"></div>
       <div id="security-list" class="item-list" role="list" hidden></div>
       <div id="error-banner" class="error-banner" role="alert" hidden></div>
     </main>
 
     <section id="detail-pane" aria-live="polite">
-      <div id="empty-detail" class="centered-state">
-        <svg class="empty-mark" aria-hidden="true"><use href="#dolmen-logo-symbol"/></svg>
-        <h2>Your archive, within reach</h2>
-        <p>Select a snapshot to browse files, restore, or stream media without downloading the whole archive.</p>
-      </div>
-
       <div id="unlock-view" class="unlock-layout" hidden>
-        <svg class="unlock-mark" aria-hidden="true"><use href="#dolmen-logo-symbol"/></svg>
-        <p class="eyebrow">Zero-knowledge workspace</p>
-        <h2>Unlock Dolmen</h2>
-        <p id="unlock-repository" class="muted">Choose a repository to continue.</p>
+        <svg class="unlock-mark" aria-hidden="true"><use href="#dolmen-logo-symbol"/></svg><p class="eyebrow">Zero-knowledge workspace</p><h2>Unlock Dolmen</h2><p id="unlock-repository" class="muted">Choose a repository to continue.</p>
         <button id="choose-unlock-repository" type="button" class="secondary full-width">Choose existing repository…</button>
         <button id="biometric-unlock" class="primary hero" hidden>Unlock with Touch ID</button>
-        <form id="unlock-form">
-          <label class="field-label" for="unlock-password">Master password</label>
-          <input id="unlock-password" class="secret-input" type="password" autocomplete="current-password" required>
-          <button id="unlock-submit" type="submit" class="primary full-width">Unlock with password</button>
-        </form>
-        <button id="recovery-unlock" class="text-button">Use an offline recovery kit</button>
-        <p id="unlock-error" class="inline-error" role="alert"></p>
+        <button id="yubikey-unlock" class="secondary full-width">Unlock with security key</button>
+        <form id="unlock-form"><label class="field-label" for="unlock-password">Master password</label><input id="unlock-password" class="secret-input" type="password" autocomplete="current-password" required><button id="unlock-submit" type="submit" class="primary full-width">Unlock with password</button></form>
+        <button id="recovery-unlock" class="text-button">Use an offline recovery kit</button><p id="unlock-error" class="inline-error" role="alert"></p>
       </div>
+
+      <div id="overview-detail" class="detail-layout" hidden>
+        <header class="detail-header"><div><p class="eyebrow">Overview</p><h2>Your protected workspace</h2></div></header>
+        <section id="overview-repository" class="info-card"></section>
+        <section><div class="section-heading"><h3>Shared drive</h3><button id="quick-mount" class="secondary">Mount drive</button></div><div id="overview-mounts" class="card-list"></div></section>
+        <section><h3>Active streams</h3><div id="overview-streams" class="card-list"></div></section>
+        <section><h3>Recent snapshots</h3><div id="recent-snapshots" class="card-list"></div></section>
+      </div>
+
+      <div id="drive-detail" class="detail-layout" hidden>
+        <header class="detail-header"><div><p class="eyebrow">Shared drive</p><h2>Browse without downloading</h2><p class="muted">Mount one snapshot or your whole archive. File metadata and thumbnails appear instantly.</p></div></header>
+        <section class="info-card mount-composer">
+          <label class="field-label" for="mount-snapshot">Contents</label><select id="mount-snapshot"></select>
+          <label class="field-label" for="mount-driver">Driver</label><select id="mount-driver"><option value="Auto">Automatic (WebDAV)</option><option value="WebDav">WebDAV</option><option value="Nfs3">NFSv3</option></select>
+          <label class="field-label" for="mount-path">Mount folder or drive</label><div class="input-row"><input id="mount-path" type="text" placeholder="Choose a mount destination"><button id="choose-mount-path" type="button" class="secondary">Choose…</button></div>
+          <label class="check-row"><input id="metadata-only" type="checkbox" checked><span>Metadata &amp; thumbnails only (block cloud downloads)</span></label>
+          <button id="mount-repository" class="primary full-width">Mount shared drive</button>
+        </section>
+        <section><h3>Mounted drives</h3><div id="mount-list" class="card-list"></div></section>
+      </div>
+
+      <div id="empty-detail" class="centered-state" hidden><svg class="empty-mark" aria-hidden="true"><use href="#dolmen-logo-symbol"/></svg><h2>Your archive, within reach</h2><p>Select a snapshot to browse files, restore, or stream media without downloading the whole archive.</p></div>
 
       <div id="snapshot-detail" class="detail-layout" hidden>
-        <header class="detail-header">
-          <div><p class="eyebrow">Snapshot</p><h2 id="detail-title">Files</h2><p id="detail-subtitle" class="muted"></p></div>
-          <button id="restore-snapshot" class="secondary">Restore…</button>
-        </header>
-        <section class="media-card">
-          <label class="field-label" for="media-file">Stream a media file</label>
-          <select id="media-file"></select>
-          <button id="start-stream" class="primary">Open in media player</button>
-          <p class="muted small">A revocable local link is opened by your player. It expires when you lock Dolmen.</p>
-        </section>
-        <section>
-          <h3>Files</h3>
-          <div id="file-list" class="file-list"></div>
-        </section>
+        <header class="detail-header"><div><p class="eyebrow">Snapshot</p><h2 id="detail-title">Files</h2><p id="detail-subtitle" class="muted"></p></div><button id="restore-snapshot" class="secondary">Restore snapshot…</button></header>
+        <div class="snapshot-browser">
+          <section><h3>Files</h3><div id="file-list" class="file-list"></div></section>
+          <section id="file-inspector" class="info-card file-inspector" hidden>
+            <p class="eyebrow">File metadata</p><h3 id="file-name"></h3><img id="file-thumbnail" class="thumbnail" alt="Embedded thumbnail" hidden>
+            <dl class="metadata-grid"><dt>Size</dt><dd id="file-size"></dd><dt>Modified</dt><dd id="file-modified"></dd><dt>Created</dt><dd id="file-created"></dd><dt>Type</dt><dd id="file-mime"></dd><dt>Dimensions</dt><dd id="file-dimensions"></dd><dt>Duration</dt><dd id="file-duration"></dd></dl>
+            <pre id="file-preview" class="preview" hidden></pre>
+            <div class="button-row"><button id="start-stream" class="primary"><svg class="button-icon" aria-hidden="true"><use href="#play-symbol"/></svg>Open in media player</button><button id="restore-file" class="secondary">Restore file…</button></div>
+            <p class="muted small">Metadata and thumbnails come from the encrypted catalog. Opening file content is always an explicit action.</p>
+          </section>
+        </div>
       </div>
 
-      <div id="security-detail" class="detail-layout" hidden>
-        <header class="detail-header"><div><p class="eyebrow">Access without re-encryption</p><h2>Security &amp; devices</h2></div></header>
-        <p class="muted">Password and slot changes rewrite only the 64 KiB repository header. Keep a separate recovery kit and a backup security key.</p>
-        <div class="action-grid">
-          <button id="add-biometric" class="secondary">Add this device</button>
-          <button id="add-yubikey" class="secondary">Add security key</button>
-          <button id="add-recovery" class="secondary">Create recovery kit</button>
-          <button id="rotate-password" class="secondary">Change password</button>
-        </div>
-        <section><h3>Unlock slots</h3><div id="slot-detail-list" class="file-list"></div></section>
-      </div>
+      <div id="security-detail" class="detail-layout" hidden><header class="detail-header"><div><p class="eyebrow">Access without re-encryption</p><h2>Security &amp; devices</h2></div></header><p class="muted">Password and slot changes rewrite only the 64 KiB repository header. Keep a separate recovery kit and a backup security key.</p><div class="action-grid"><button id="add-biometric" class="secondary">Add this device</button><button id="add-yubikey" class="secondary">Add security key</button><button id="add-recovery" class="secondary">Create recovery kit</button><button id="rotate-password" class="secondary">Change password</button></div><section><h3>Unlock slots</h3><div id="slot-detail-list" class="file-list"></div></section></div>
     </section>
   </div>
 
@@ -120,17 +107,16 @@
       <form id="security-form">
         <div id="modal-path-wrap"><label id="modal-path-label" class="field-label" for="modal-path">Folder</label><div class="input-row"><input id="modal-path" type="text" autocomplete="off"><button id="choose-modal-path" type="button" class="secondary">Choose…</button></div></div>
         <div id="modal-profile-wrap"><label class="field-label" for="modal-profile">Storage profile</label><select id="modal-profile"><option value="SyncFolder">Cloud-synced folder</option><option value="ObjectStore">Direct object storage</option></select></div>
+        <div id="modal-cloud-wrap" hidden><label class="field-label" for="modal-cloud-uri">Cloud repository URI</label><input id="modal-cloud-uri" type="text" autocomplete="off" placeholder="s3://bucket/prefix"><label class="field-label" for="modal-cloud-access">Access key ID</label><input id="modal-cloud-access" type="text" autocomplete="off"><label class="field-label" for="modal-cloud-secret">Secret access key</label><input id="modal-cloud-secret" class="secret-input" type="password" autocomplete="off"></div>
         <div id="modal-label-wrap"><label class="field-label" for="modal-label">Label</label><input id="modal-label" type="text" autocomplete="off"></div>
         <div id="modal-new-password-wrap" hidden><label class="field-label" for="modal-new-password">New master password</label><input id="modal-new-password" class="secret-input" type="password" autocomplete="new-password"></div>
-        <div id="modal-human-wrap">
-          <label class="field-label" for="modal-human-slot">Confirm with</label>
-          <select id="modal-human-slot"></select>
-        </div>
-        <div id="modal-password-wrap">
-          <label class="field-label" for="modal-password">Current master password</label>
-          <input id="modal-password" class="secret-input" type="password" autocomplete="current-password">
-          <p class="muted small">Human confirmation is required for this security change.</p>
-        </div>
+        <div id="modal-confirm-password-wrap" hidden><label class="field-label" for="modal-confirm-password">Confirm new master password</label><input id="modal-confirm-password" class="secret-input" type="password" autocomplete="new-password"></div>
+        <div id="modal-tags-wrap" hidden><label class="field-label" for="modal-tag-input">Tags</label><input id="modal-tag-input" type="text" autocomplete="off" placeholder="Type a tag and press Enter"><div id="modal-tags" class="tag-list" aria-live="polite"></div></div>
+        <div id="modal-require-pin-wrap" class="check-row" hidden><input id="modal-require-pin" type="checkbox"><label for="modal-require-pin">Require the security key PIN</label></div>
+        <div id="modal-advance-epoch-wrap" class="check-row" hidden><input id="modal-advance-epoch" type="checkbox"><label for="modal-advance-epoch">Advance the encryption epoch</label></div>
+        <div id="modal-human-wrap"><label class="field-label" for="modal-human-slot">Confirm with</label><select id="modal-human-slot"></select></div>
+        <div id="modal-password-wrap"><label id="modal-password-label" class="field-label" for="modal-password">Current master password</label><input id="modal-password" class="secret-input" type="password" autocomplete="current-password"><p class="muted small">Human confirmation is required for this security change.</p></div>
+        <button id="choose-recovery-file" type="button" class="secondary full-width" hidden>Choose recovery SVG or text file…</button>
         <p id="modal-error" class="inline-error" role="alert"></p>
         <button id="modal-submit" type="submit" class="primary full-width">Continue</button>
       </form>

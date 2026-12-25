@@ -1,0 +1,11 @@
+{
+  "identifier": "default",
+  "description": "Least-privilege desktop IPC and native file dialog access",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "dialog:allow-open",
+    "dialog:allow-save",
+    "dialog:allow-message"
+  ]
+}

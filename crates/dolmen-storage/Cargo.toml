@@ -6,6 +6,7 @@ rust-version.workspace = true
 license-file.workspace = true
 repository.workspace = true
 description = "Dual-mode transport, encrypted index, snapshots, and frame caches"
+include = ["src/**", "tests/**", "Cargo.toml", "LICENSE", "LICENSE-APACHE", "NOTICE"]
 
 [dependencies]
 blake3.workspace = true
@@ -14,6 +15,7 @@ dolmen-format = { path = "../dolmen-format", version = "0.1.0" }
 futures.workspace = true
 getrandom.workspace = true
 globset.workspace = true
+image.workspace = true
 moka.workspace = true
 opendal.workspace = true
 postcard.workspace = true

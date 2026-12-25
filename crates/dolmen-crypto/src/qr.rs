@@ -334,7 +334,7 @@ fn mask_bit(mask: u8, x: usize, y: usize) -> Result<bool> {
         1 => Ok(y.is_multiple_of(2)),
         2 => Ok(x.is_multiple_of(3)),
         3 => Ok((x + y).is_multiple_of(3)),
-        4 => Ok((x / 2 + y / 3).is_multiple_of(2)),
+        4 => Ok((y / 2 + x / 3).is_multiple_of(2)),
         5 => Ok((x * y) % 2 + (x * y) % 3 == 0),
         6 => Ok(((x * y) % 2 + (x * y) % 3).is_multiple_of(2)),
         7 => Ok(((x + y) % 2 + (x * y) % 3).is_multiple_of(2)),

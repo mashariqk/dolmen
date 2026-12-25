@@ -6,12 +6,14 @@ mod cache_index;
 mod error;
 mod maintenance;
 mod manifest;
+mod metadata;
 mod path;
 mod reader;
 mod snapshot;
 mod transport;
 
 pub use cache_index::EncryptedIndex;
+pub use dolmen_format::{FileEnvelopeEntry, SnapshotEnvelope, ThumbnailBlob, ThumbnailFormat};
 pub use error::{Result, StorageError};
 pub use maintenance::{CompactOptions, CompactReport, compact_packs};
 pub use manifest::{FileEntry, SnapshotManifest, SnapshotReport, SnapshotSummary};

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use dolmen_crypto::{open_blob, seal_blob};
+use dolmen_format::SnapshotEnvelope;
 use rusqlite::{Connection, OptionalExtension, params};
 use zeroize::Zeroizing;
 
@@ -49,6 +50,11 @@ impl EncryptedIndex {
                  size INTEGER NOT NULL,
                  modified INTEGER NOT NULL,
                  sealed_entry BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS envelope_cache (
+                 snapshot_id BLOB PRIMARY KEY,
+                 generation INTEGER NOT NULL,
+                 sealed_envelope BLOB NOT NULL
              );",
         )?;
         Ok(Self {
@@ -79,7 +85,9 @@ impl EncryptedIndex {
         let Some(sealed) = sealed else {
             return Ok(None);
         };
-        let plaintext = open_blob(&self.key, &cache_aad(&hash), &sealed)?;
+        let Ok(plaintext) = open_blob(&self.key, &cache_aad(&hash), &sealed) else {
+            return Ok(None);
+        };
         let entry: FileEntry = postcard::from_bytes(&plaintext)?;
         if entry.path != virtual_path || entry.size != size || entry.modified_unix != modified_unix
         {
@@ -88,9 +96,61 @@ impl EncryptedIndex {
         Ok(Some(entry))
     }
 
+    pub fn lookup_envelope(
+        &self,
+        id: &[u8; 16],
+        expected_path: &str,
+    ) -> Result<Option<SnapshotEnvelope>> {
+        let connection = self.connection.lock().map_err(|_| StorageError::Index)?;
+        let cached = connection
+            .query_row(
+                "SELECT generation, sealed_envelope FROM envelope_cache WHERE snapshot_id = ?1",
+                params![id.as_slice()],
+                |row| {
+                    let generation = row.get::<_, i64>(0)?;
+                    let sealed = row.get::<_, Vec<u8>>(1)?;
+                    Ok((generation, sealed))
+                },
+            )
+            .optional()?;
+        drop(connection);
+        let Some((generation, sealed)) = cached else {
+            return Ok(None);
+        };
+        let generation = u64::try_from(generation).map_err(|_| StorageError::Index)?;
+        let Ok(plaintext) = open_blob(&self.key, &envelope_aad(id, generation), &sealed) else {
+            return Ok(None);
+        };
+        let envelope: SnapshotEnvelope = postcard::from_bytes(&plaintext)?;
+        if &envelope.id != id
+            || envelope.generation != generation
+            || envelope.manifest_path != expected_path
+        {
+            return Ok(None);
+        }
+        Ok(Some(envelope))
+    }
+
+    pub fn store_envelope(&self, envelope: &SnapshotEnvelope) -> Result<()> {
+        let generation = i64::try_from(envelope.generation).map_err(|_| StorageError::Index)?;
+        let plaintext = Zeroizing::new(postcard::to_stdvec(envelope)?);
+        let sealed = seal_blob(
+            &self.key,
+            &envelope_aad(&envelope.id, envelope.generation),
+            &plaintext,
+        )?;
+        let connection = self.connection.lock().map_err(|_| StorageError::Index)?;
+        connection.execute(
+            "INSERT INTO envelope_cache (snapshot_id, generation, sealed_envelope) VALUES (?1, ?2, ?3)
+             ON CONFLICT(snapshot_id) DO UPDATE SET generation = excluded.generation, sealed_envelope = excluded.sealed_envelope",
+            params![envelope.id.as_slice(), generation, sealed],
+        )?;
+        Ok(())
+    }
+
     pub fn clear(&self) -> Result<()> {
         let connection = self.connection.lock().map_err(|_| StorageError::Index)?;
-        connection.execute("DELETE FROM stat_cache", [])?;
+        connection.execute_batch("DELETE FROM stat_cache; DELETE FROM envelope_cache;")?;
         Ok(())
     }
 
@@ -113,6 +173,13 @@ impl EncryptedIndex {
 
 fn path_hash(key: &[u8; 32], path: &str) -> [u8; 32] {
     *blake3::keyed_hash(key, path.as_bytes()).as_bytes()
+}
+
+fn envelope_aad(id: &[u8; 16], generation: u64) -> Vec<u8> {
+    let mut aad = b"dlmn.cache.envelope.v1".to_vec();
+    aad.extend_from_slice(id);
+    aad.extend_from_slice(&generation.to_le_bytes());
+    aad
 }
 
 fn cache_aad(hash: &[u8; 32]) -> Vec<u8> {

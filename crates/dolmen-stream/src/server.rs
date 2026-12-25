@@ -36,6 +36,8 @@ struct ActiveStream {
     size: u64,
     etag: String,
     expires: tokio::time::Instant,
+    expires_unix: u64,
+    url: String,
 }
 
 #[derive(Clone)]
@@ -44,6 +46,7 @@ pub struct StreamRegistry {
     port: u16,
 }
 
+#[derive(Clone)]
 pub struct StreamTicket {
     pub id: String,
     pub url: String,
@@ -117,6 +120,15 @@ impl StreamRegistry {
         if safe_name.is_empty() {
             return Err(StreamError::InvalidRequest);
         }
+        let url = format!(
+            "http://127.0.0.1:{}/stream/{token_hex}/{safe_name}",
+            self.port
+        );
+        let expires_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| StreamError::InvalidRequest)?
+            .as_secs()
+            .saturating_add(u64::from(ttl) * 60);
         let active = ActiveStream {
             id: id.clone(),
             reader,
@@ -125,19 +137,13 @@ impl StreamRegistry {
             size: file_size,
             etag,
             expires: tokio::time::Instant::now() + Duration::from_secs(u64::from(ttl) * 60),
+            expires_unix,
+            url: url.clone(),
         };
         self.active.write().await.insert(id.clone(), active);
-        let expires_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| StreamError::InvalidRequest)?
-            .as_secs()
-            .saturating_add(u64::from(ttl) * 60);
         Ok(StreamTicket {
             id,
-            url: format!(
-                "http://127.0.0.1:{}/stream/{token_hex}/{safe_name}",
-                self.port
-            ),
+            url,
             expires_unix,
         })
     }
@@ -151,7 +157,26 @@ impl StreamRegistry {
     }
 
     pub async fn active_count(&self) -> usize {
+        let now = tokio::time::Instant::now();
+        self.active
+            .write()
+            .await
+            .retain(|_, stream| stream.expires > now);
         self.active.read().await.len()
+    }
+
+    pub async fn list(&self) -> Vec<StreamTicket> {
+        self.active_count().await;
+        self.active
+            .read()
+            .await
+            .values()
+            .map(|stream| StreamTicket {
+                id: stream.id.clone(),
+                url: stream.url.clone(),
+                expires_unix: stream.expires_unix,
+            })
+            .collect()
     }
 }
 
@@ -175,7 +200,7 @@ async fn serve_validated(
     method: &Method,
     headers: &HeaderMap,
 ) -> Result<Response<Body>> {
-    if !peer.ip().is_loopback() || !valid_host(headers) || cross_origin(headers) {
+    if !peer.ip().is_loopback() || !valid_host(headers, registry.port) || cross_origin(headers) {
         return Err(StreamError::Forbidden);
     }
     if method != Method::GET && method != Method::HEAD {
@@ -369,12 +394,11 @@ fn parse_range(value: &str, size: u64) -> Result<(u64, u64)> {
     Ok((start, end))
 }
 
-fn valid_host(headers: &HeaderMap) -> bool {
-    let Some(host) = headers.get(HOST).and_then(|value| value.to_str().ok()) else {
-        return false;
-    };
-    let name = host.split_once(':').map_or(host, |(name, _)| name);
-    name == "127.0.0.1"
+fn valid_host(headers: &HeaderMap, port: u16) -> bool {
+    headers
+        .get(HOST)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|host| host == format!("127.0.0.1:{port}"))
 }
 
 fn cross_origin(headers: &HeaderMap) -> bool {
@@ -382,7 +406,7 @@ fn cross_origin(headers: &HeaderMap) -> bool {
         || headers
             .get("sec-fetch-site")
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value == "cross-site")
+            .is_some_and(|value| value != "none")
 }
 
 fn decode_token(token: &str) -> Result<Zeroizing<Vec<u8>>> {

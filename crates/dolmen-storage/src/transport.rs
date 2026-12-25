@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -132,6 +132,7 @@ pub struct Repository {
     staging_root: Option<PathBuf>,
     hydrated: Mutex<VecDeque<HydratedPack>>,
     hydrated_bytes: Mutex<u64>,
+    read_counts: Mutex<BTreeMap<String, u64>>,
 }
 
 impl Repository {
@@ -163,13 +164,15 @@ impl Repository {
                 validate_canonical(&canonical)?;
                 let root_text = canonical.to_str().ok_or(StorageError::InvalidRequest)?;
                 let operator = Operator::new(services::Fs::default().root(root_text))?;
-                let parent = canonical.parent().ok_or(StorageError::PathIsolation)?;
                 let hash = blake3::hash(canonical.to_string_lossy().as_bytes()).to_hex();
                 let shard = hash
                     .as_str()
                     .get(..16)
                     .ok_or(StorageError::InvalidRequest)?;
-                let staging = parent.join(".dolmen-staging").join(shard);
+                let staging = canonical
+                    .parent()
+                    .map(|parent| parent.join(".dolmen-staging").join(shard))
+                    .unwrap_or_else(|| canonical.join(".dolmen-staging").join(shard));
                 create_private_dir_all(&staging)?;
                 descriptor.canonical = canonical.to_string_lossy().into_owned();
                 (operator, Some(canonical), Some(staging))
@@ -240,7 +243,31 @@ impl Repository {
             staging_root,
             hydrated: Mutex::new(VecDeque::new()),
             hydrated_bytes: Mutex::new(0),
+            read_counts: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    pub fn read_counts(&self) -> BTreeMap<String, u64> {
+        self.read_counts
+            .lock()
+            .map(|counts| counts.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_read_counts(&self) {
+        if let Ok(mut counts) = self.read_counts.lock() {
+            counts.clear();
+        }
+    }
+
+    fn record_read(&self, path: &str) {
+        if let Ok(mut counts) = self.read_counts.lock() {
+            let prefix = path.split('/').next().unwrap_or(path).to_owned();
+            counts
+                .entry(prefix)
+                .and_modify(|count| *count = count.saturating_add(1))
+                .or_insert(1);
+        }
     }
 
     pub fn descriptor(&self) -> &RepositoryDescriptor {
@@ -258,14 +285,45 @@ impl Repository {
                 self.operator
                     .create_dir(&format!("meta/{directory}/"))
                     .await?;
+                self.operator
+                    .create_dir(&format!("catalog/{directory}/"))
+                    .await?;
             }
         }
         Ok(())
     }
 
     pub async fn write_header(&self, bytes: &[u8]) -> Result<()> {
-        self.write_object("repo.header.bak", bytes).await?;
-        self.write_object("repo.header", bytes).await
+        let previous = self
+            .read_header()
+            .await
+            .ok()
+            .filter(|bytes| dolmen_crypto::Header::decode(bytes).is_ok());
+        let previous = match previous {
+            Some(previous) => previous,
+            None => self
+                .read_header_backup()
+                .await
+                .ok()
+                .filter(|bytes| dolmen_crypto::Header::decode(bytes).is_ok())
+                .unwrap_or_else(|| bytes.to_vec()),
+        };
+        self.write_header_object("repo.header.bak", &previous)
+            .await?;
+        self.write_header_object("repo.header", bytes).await
+    }
+
+    async fn write_header_object(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        for attempt in 0..4_u8 {
+            match self.write_object(path, bytes).await {
+                Ok(()) => return Ok(()),
+                Err(_) if cfg!(windows) && attempt < 3 => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(StorageError::Transport)
     }
 
     pub async fn read_header(&self) -> Result<Vec<u8>> {
@@ -297,6 +355,7 @@ impl Repository {
     }
 
     pub async fn read_whole(&self, path: &str, maximum: usize) -> Result<Vec<u8>> {
+        self.record_read(path);
         let metadata = self.operator.stat(path).await?;
         let length =
             usize::try_from(metadata.content_length()).map_err(|_| StorageError::InvalidRequest)?;
@@ -311,6 +370,7 @@ impl Repository {
     }
 
     pub async fn read_exact(&self, path: &str, start: u64, end: u64) -> Result<Vec<u8>> {
+        self.record_read(path);
         if end < start || end - start > 64 * 1024 * 1024 {
             return Err(StorageError::InvalidRequest);
         }
@@ -327,10 +387,12 @@ impl Repository {
     }
 
     pub async fn size(&self, path: &str) -> Result<u64> {
+        self.record_read(path);
         Ok(self.operator.stat(path).await?.content_length())
     }
 
     pub async fn exists(&self, path: &str) -> Result<bool> {
+        self.record_read(path);
         match self.operator.stat(path).await {
             Ok(_) => Ok(true),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
@@ -339,10 +401,15 @@ impl Repository {
     }
 
     pub async fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        self.record_read(prefix);
         let entries = self.operator.list_with(prefix).recursive(true).await?;
         Ok(entries
             .into_iter()
-            .filter(|entry| entry.metadata().is_file())
+            .filter(|entry| {
+                entry.metadata().is_file()
+                    && !entry.path().starts_with(".dolmen-staging/")
+                    && entry.path() != ".dolmen-staging"
+            })
             .map(|entry| entry.path().to_owned())
             .collect())
     }
@@ -362,16 +429,22 @@ impl Repository {
         tokio::task::spawn_blocking(move || hydrate_one(&path))
             .await
             .map_err(|_| StorageError::Task)??;
-        let mut queue = self.hydrated.lock().map_err(|_| StorageError::Task)?;
-        let mut total = self.hydrated_bytes.lock().map_err(|_| StorageError::Task)?;
-        queue.push_back(HydratedPack { path: local, bytes });
-        *total = total.saturating_add(bytes);
-        while *total > 4 * 1024 * 1024 * 1024 {
-            let Some(old) = queue.pop_front() else {
-                break;
-            };
-            *total = total.saturating_sub(old.bytes);
-            dehydrate_best_effort(&old.path);
+        let mut evicted = Vec::new();
+        {
+            let mut queue = self.hydrated.lock().map_err(|_| StorageError::Task)?;
+            let mut total = self.hydrated_bytes.lock().map_err(|_| StorageError::Task)?;
+            queue.push_back(HydratedPack { path: local, bytes });
+            *total = total.saturating_add(bytes);
+            while *total > 4 * 1024 * 1024 * 1024 {
+                let Some(old) = queue.pop_front() else {
+                    break;
+                };
+                *total = total.saturating_sub(old.bytes);
+                evicted.push(old.path);
+            }
+        }
+        for path in evicted {
+            dehydrate_best_effort(&path);
         }
         Ok(())
     }
@@ -388,29 +461,59 @@ impl Repository {
         let relative = safe_virtual_path(path)?;
         let destination = root.join(&relative);
         if let Some(parent) = destination.parent() {
-            create_private_dir_all(parent)?;
-        }
-        if let Some(parent) = destination.parent() {
+            if !parent.exists() {
+                create_private_dir_all(parent)?;
+            }
             let canonical = std::fs::canonicalize(parent)?;
             validate_canonical(&canonical)?;
         }
-        let temporary = staging.join(format!("{}.tmp", encode_hex(&random_id()?)));
-        let result = tokio::task::spawn_blocking({
-            let temporary = temporary.clone();
-            let destination = destination.clone();
-            let bytes = bytes.to_vec();
-            move || write_staged(&temporary, &destination, &bytes)
-        })
-        .await
-        .map_err(|_| StorageError::Task)?;
+        let unique = encode_hex(&random_id()?);
+        let mut temporary = staging.join(format!("{unique}.tmp"));
+        let mut result = write_async(&temporary, &destination, bytes, &unique).await?;
+        if result
+            .as_ref()
+            .is_err_and(|error| error.raw_os_error() == Some(17))
+        {
+            let _ = std::fs::remove_file(&temporary);
+            let hash = blake3::hash(root.to_string_lossy().as_bytes()).to_hex();
+            let shard = hash
+                .as_str()
+                .get(..16)
+                .ok_or(StorageError::InvalidRequest)?;
+            let fallback = root.join(".dolmen-staging").join(shard);
+            create_private_dir_all(&fallback)?;
+            let unique = encode_hex(&random_id()?);
+            temporary = fallback.join(format!("{unique}.tmp"));
+            result = write_async(&temporary, &destination, bytes, &unique).await?;
+        }
         if result.is_err() {
             let _ = std::fs::remove_file(&temporary);
         }
-        result
+        result.map_err(Into::into)
     }
 }
 
-fn write_staged(temporary: &Path, destination: &Path, bytes: &[u8]) -> Result<()> {
+async fn write_async(
+    temporary: &Path,
+    destination: &Path,
+    bytes: &[u8],
+    unique: &str,
+) -> Result<std::io::Result<()>> {
+    let temporary = temporary.to_owned();
+    let destination = destination.to_owned();
+    let bytes = bytes.to_vec();
+    let unique = unique.to_owned();
+    tokio::task::spawn_blocking(move || write_staged(&temporary, &destination, &bytes, &unique))
+        .await
+        .map_err(|_| StorageError::Task)
+}
+
+fn write_staged(
+    temporary: &Path,
+    destination: &Path,
+    bytes: &[u8],
+    unique: &str,
+) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -423,7 +526,17 @@ fn write_staged(temporary: &Path, destination: &Path, bytes: &[u8]) -> Result<()
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(temporary, destination)?;
+    if destination.exists() {
+        let backup = destination.with_extension(format!("dolmen-backup-{unique}"));
+        std::fs::rename(destination, &backup)?;
+        if let Err(error) = std::fs::rename(temporary, destination) {
+            let _ = std::fs::rename(&backup, destination);
+            return Err(error);
+        }
+        std::fs::remove_file(backup)?;
+    } else {
+        std::fs::rename(temporary, destination)?;
+    }
     #[cfg(unix)]
     if let Some(parent) = destination.parent() {
         std::fs::File::open(parent)?.sync_all()?;

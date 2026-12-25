@@ -48,53 +48,38 @@ impl RuntimePaths {
                 .ok_or(DaemonError::Protocol)?;
             let directory = base.join("Dolmen").join("run");
             create_runtime_dir(&directory)?;
-            let output = std::process::Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
-                ])
-                .output()?;
-            if !output.status.success() {
-                return Err(DaemonError::Protocol);
-            }
-            let sid = String::from_utf8(output.stdout)
-                .map_err(|_| DaemonError::Protocol)?
-                .trim()
-                .to_owned();
-            if sid.is_empty()
-                || !sid
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || byte == b'-')
-            {
-                return Err(DaemonError::Protocol);
-            }
+            let canonical = std::fs::canonicalize(&directory)?;
+            let digest = blake3::hash(canonical.to_string_lossy().as_bytes()).to_hex();
+            let shard = digest.as_str().get(..16).ok_or(DaemonError::Protocol)?;
             Ok(Self {
                 cookie: directory.join("ipc.cookie"),
                 directory,
-                endpoint: format!(r"\\.\pipe\dolmen-{sid}"),
+                endpoint: format!(r"\\.\pipe\dolmen-{shard}"),
             })
         }
     }
 
     pub fn cache_directory() -> Result<PathBuf> {
-        #[cfg(unix)]
-        {
-            Self::current()
-                .map(|paths| paths.directory)
-                .map_err(|_| DaemonError::Transport)
-        }
+        #[cfg(target_os = "macos")]
+        let directory = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|home| home.join("Library").join("Caches").join("Dolmen"))
+            .ok_or(DaemonError::Transport)?;
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let directory = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+            .map(|base| base.join("dolmen"))
+            .ok_or(DaemonError::Transport)?;
         #[cfg(windows)]
-        {
-            let base = std::env::var_os("LOCALAPPDATA")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-                .ok_or(DaemonError::Transport)?;
-            let directory = base.join("Dolmen").join("cache");
-            create_runtime_dir(&directory).map_err(|_| DaemonError::Transport)?;
-            Ok(directory)
-        }
+        let directory = std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .map(|base| base.join("Dolmen").join("cache"))
+            .ok_or(DaemonError::Transport)?;
+        create_runtime_dir(&directory).map_err(|_| DaemonError::Transport)?;
+        Ok(directory)
     }
 
     pub fn read_cookie(&self) -> Result<Zeroizing<Vec<u8>>> {
@@ -105,6 +90,16 @@ impl RuntimePaths {
             return Ok(cookie);
         }
         canonical_source(&self.cookie).map_err(|_| DaemonError::Protocol)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let metadata = std::fs::metadata(&self.cookie)?;
+            if metadata.permissions().mode() & 0o777 != 0o600
+                || metadata.uid() != std::fs::metadata(&self.directory)?.uid()
+            {
+                return Err(DaemonError::Protocol);
+            }
+        }
         let cookie = Zeroizing::new(std::fs::read(&self.cookie)?);
         if cookie.len() != 32 {
             return Err(DaemonError::Protocol);

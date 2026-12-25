@@ -1,28 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dolmen_crypto::UnlockedHeader;
 use dolmen_format::{
     CHUNK_ID_CONTEXT, Chunker, DATA_AEAD_CONTEXT, Extent, FASTCDC_SEED_CONTEXT, FormatError,
-    META_AEAD_CONTEXT, PackBuilder, PackKind, PlainChunk, PreparedChunk, SealedPack, SeekTable,
+    PackBuilder, PackKind, PreparedChunk, SealedEnvelope, SealedPack, SeekTable, SnapshotEnvelope,
     encode_hex, is_media_path, pack_path, random_id,
 };
-use futures::StreamExt;
-use futures::stream::FuturesUnordered;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 use walkdir::WalkDir;
-use zeroize::Zeroizing;
 
 use crate::cache_index::EncryptedIndex;
 use crate::error::{Result, StorageError};
 use crate::maintenance::{CompactOptions, compact_packs};
-use crate::manifest::{FileEntry, SnapshotManifest, SnapshotReport};
+use crate::manifest::{FileEntry, SnapshotManifest, SnapshotReport, seal_manifest_packs};
 use crate::path::{
     canonical_restore_root, canonical_source, create_private_dir_all, safe_virtual_path,
 };
@@ -35,18 +32,21 @@ pub struct SnapshotRequest {
     pub excludes: Vec<String>,
 }
 
-struct SourceFile {
-    canonical: PathBuf,
-    virtual_path: String,
-    size: u64,
-    modified_unix: u64,
-    unix_mode: Option<u32>,
-    windows_attributes: Option<u32>,
+pub(crate) struct SourceFile {
+    pub(crate) canonical: PathBuf,
+    pub(crate) virtual_path: String,
+    pub(crate) size: u64,
+    pub(crate) modified_unix: u64,
+    pub(crate) created_unix: Option<u64>,
+    pub(crate) unix_mode: Option<u32>,
+    pub(crate) windows_attributes: Option<u32>,
 }
 
 struct PendingSnapshot {
     manifest: SnapshotManifest,
-    metadata_pack: SealedPack,
+    metadata_packs: Vec<SealedPack>,
+    catalog: SealedEnvelope,
+    envelope: SnapshotEnvelope,
     files_stat_skipped: u64,
     deduplicated_bytes: u64,
     sealed_packs: u64,
@@ -55,7 +55,7 @@ struct PendingSnapshot {
 struct UploadPool {
     repository: Arc<Repository>,
     semaphore: Arc<Semaphore>,
-    pending: FuturesUnordered<JoinHandle<Result<()>>>,
+    pending: JoinSet<Result<()>>,
 }
 
 impl UploadPool {
@@ -63,7 +63,7 @@ impl UploadPool {
         Self {
             repository,
             semaphore: Arc::new(Semaphore::new(4)),
-            pending: FuturesUnordered::new(),
+            pending: JoinSet::new(),
         }
     }
 
@@ -78,22 +78,22 @@ impl UploadPool {
             .await
             .map_err(|_| StorageError::Task)?;
         let repository = self.repository.clone();
-        self.pending.push(tokio::spawn(async move {
+        self.pending.spawn(async move {
             let _permit: OwnedSemaphorePermit = permit;
             repository.write_pack(&pack).await
-        }));
+        });
         Ok(())
     }
 
     async fn wait_one(&mut self) -> Result<()> {
-        let result = self.pending.next().await.ok_or(StorageError::Task)?;
+        let result = self.pending.join_next().await.ok_or(StorageError::Task)?;
         result.map_err(|_| StorageError::Task)??;
         Ok(())
     }
 
     async fn finish(mut self) -> Result<()> {
         let mut failed = false;
-        while let Some(result) = self.pending.next().await {
+        while let Some(result) = self.pending.join_next().await {
             if result
                 .map_err(|_| StorageError::Task)
                 .and_then(|inner| inner)
@@ -116,23 +116,49 @@ pub async fn create_snapshot(
     request: SnapshotRequest,
     index: Option<Arc<EncryptedIndex>>,
 ) -> Result<SnapshotReport> {
+    let mut live_packs = repository.list("data/").await?;
+    live_packs.extend(repository.list("nursery/").await?);
+    let live_packs: HashSet<String> = live_packs.into_iter().collect();
     let mut pool = UploadPool::new(repository.clone());
-    let pending =
-        match create_data_packs(&repository, unlocked, &request, index.clone(), &mut pool).await {
-            Ok(pending) => pending,
-            Err(error) => {
-                let _ = pool.finish().await;
-                return Err(error);
-            }
-        };
+    let pending = match create_data_packs(
+        &repository,
+        unlocked,
+        &request,
+        index.clone(),
+        &live_packs,
+        &mut pool,
+    )
+    .await
+    {
+        Ok(pending) => pending,
+        Err(error) => {
+            let _ = pool.finish().await;
+            return Err(error);
+        }
+    };
     pool.finish().await?;
-    repository.write_pack(&pending.metadata_pack).await?;
-    let summary = pending.manifest.summary(pending.metadata_pack.path.clone());
+    for pack in &pending.metadata_packs {
+        repository.write_pack(pack).await?;
+    }
+    repository
+        .write_object(&pending.catalog.path, &pending.catalog.bytes)
+        .await?;
+    if let Some(index) = &index {
+        index.store_envelope(&pending.envelope)?;
+    }
+    let manifest_path = pending
+        .metadata_packs
+        .last()
+        .map(|pack| pack.path.clone())
+        .ok_or(StorageError::Integrity)?;
+    let summary = pending.manifest.summary(manifest_path);
+    let metadata_count =
+        u64::try_from(pending.metadata_packs.len()).map_err(|_| StorageError::InvalidRequest)?;
     let mut report = SnapshotReport {
         summary,
         files_stat_skipped: pending.files_stat_skipped,
         deduplicated_bytes: pending.deduplicated_bytes,
-        sealed_packs: pending.sealed_packs + 1,
+        sealed_packs: pending.sealed_packs.saturating_add(metadata_count),
     };
     let threshold = match repository.descriptor().profile {
         dolmen_format::StorageProfile::SyncFolder => 16,
@@ -168,6 +194,7 @@ async fn create_data_packs(
     unlocked: &UnlockedHeader,
     request: &SnapshotRequest,
     index: Option<Arc<EncryptedIndex>>,
+    live_packs: &HashSet<String>,
     pool: &mut UploadPool,
 ) -> Result<PendingSnapshot> {
     let sources = collect_sources(request)?;
@@ -190,11 +217,13 @@ async fn create_data_packs(
         new_builder(pack_kind, repository, epoch, cipher, &data_key)?;
     let mut deduplicated: HashMap<[u8; 32], Extent> = HashMap::new();
     let mut files = Vec::new();
+    let mut envelope_entries = Vec::new();
     let mut files_stat_skipped = 0_u64;
     let mut deduplicated_bytes = 0_u64;
     let mut sealed_packs = 0_u64;
 
     for source in sources {
+        envelope_entries.push(crate::metadata::extract(&source));
         let source_key = source.canonical.to_string_lossy().into_owned();
         if let Some(index) = &index
             && let Some(entry) = index.lookup(
@@ -203,6 +232,10 @@ async fn create_data_packs(
                 source.size,
                 source.modified_unix,
             )?
+            && entry
+                .extents
+                .iter()
+                .all(|extent| live_packs.contains(&extent.pack_path))
         {
             for extent in &entry.extents {
                 let mut template = extent.clone();
@@ -283,37 +316,44 @@ async fn create_data_packs(
         sealed_packs = sealed_packs.saturating_add(1);
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
-    let manifest = SnapshotManifest {
+    let mut manifest = SnapshotManifest {
         version: 1,
         generation: 0,
         id: random_id()?,
         created_unix: unix_time()?,
         epoch,
         tags: request.tags.clone(),
+        metadata_parts: Vec::new(),
         files,
     };
-    let serialized = Zeroizing::new(postcard::to_stdvec(&manifest)?);
-    let manifest_chunk_id = *blake3::keyed_hash(&chunk_key, &serialized).as_bytes();
-    let prepared = PreparedChunk::prepare(
-        PlainChunk {
-            id: manifest_chunk_id,
-            plaintext: serialized,
-        },
-        false,
-    )?;
-    let meta_key = unlocked.keyring().derive_subkey(epoch, META_AEAD_CONTEXT)?;
-    let mut metadata_builder = PackBuilder::new(
-        PackKind::Metadata,
-        repository.descriptor().profile,
+    let metadata_packs = seal_manifest_packs(&manifest, unlocked, repository.descriptor().profile)?;
+    manifest.metadata_parts = metadata_packs
+        .iter()
+        .map(|pack| pack.path.clone())
+        .collect();
+    let manifest_path = metadata_packs
+        .last()
+        .map(|pack| pack.path.clone())
+        .ok_or(StorageError::Integrity)?;
+    envelope_entries.sort_by(|left, right| left.path.cmp(&right.path));
+    crate::metadata::apply_thumbnail_budget(&mut envelope_entries);
+    let envelope = SnapshotEnvelope {
+        version: 1,
+        generation: 0,
+        id: manifest.id,
+        created_unix: manifest.created_unix,
         epoch,
-        cipher,
-        *meta_key,
-    )?;
-    metadata_builder.add_chunk(&prepared)?;
-    let metadata_pack = metadata_builder.finish()?;
+        tags: manifest.tags.clone(),
+        logical_bytes: total_bytes,
+        manifest_path,
+        entries: envelope_entries,
+    };
+    let catalog = dolmen_format::seal_envelope(&envelope, unlocked.keyring(), cipher)?;
     Ok(PendingSnapshot {
         manifest,
-        metadata_pack,
+        metadata_packs,
+        catalog,
+        envelope,
         files_stat_skipped,
         deduplicated_bytes,
         sealed_packs,
@@ -347,15 +387,27 @@ fn collect_sources(request: &SnapshotRequest) -> Result<Vec<SourceFile>> {
         .map_err(|_| StorageError::InvalidRequest)?;
     let mut files = Vec::new();
     for source in &request.sources {
+        if excludes.is_match(source) {
+            continue;
+        }
         let canonical = canonical_source(source)?;
         let metadata = std::fs::metadata(&canonical)?;
         if metadata.is_file() {
             collect_file(&canonical, &canonical, &excludes, &mut files)?;
         } else if metadata.is_dir() {
-            for entry in WalkDir::new(&canonical)
+            let walker = WalkDir::new(&canonical)
                 .follow_links(false)
                 .sort_by_file_name()
-            {
+                .into_iter()
+                .filter_entry(|entry| {
+                    if entry.file_type().is_dir() && entry.file_name() == ".dolmen-staging" {
+                        return false;
+                    }
+                    let path = entry.path();
+                    let relative = path.strip_prefix(&canonical).unwrap_or(path);
+                    !excludes.is_match(relative) && !excludes.is_match(path)
+                });
+            for entry in walker {
                 let entry = entry.map_err(|_| StorageError::Transport)?;
                 if entry.file_type().is_dir() {
                     continue;
@@ -365,6 +417,13 @@ fn collect_sources(request: &SnapshotRequest) -> Result<Vec<SourceFile>> {
         } else {
             return Err(StorageError::PathIsolation);
         }
+    }
+    let mut virtual_paths = std::collections::BTreeSet::new();
+    if files
+        .iter()
+        .any(|file| !virtual_paths.insert(file.virtual_path.clone()))
+    {
+        return Err(StorageError::InvalidRequest);
     }
     files.sort_by(|left, right| {
         left.virtual_path
@@ -395,12 +454,18 @@ fn collect_file(
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| StorageError::InvalidRequest)?
         .as_secs();
+    let created_unix = metadata
+        .created()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs());
     let (unix_mode, windows_attributes) = platform_attributes(&metadata);
     files.push(SourceFile {
         canonical,
         virtual_path,
         size: metadata.len(),
         modified_unix,
+        created_unix,
         unix_mode,
         windows_attributes,
     });
@@ -462,7 +527,9 @@ pub async fn restore_snapshot(
         }
         let destination = target.join(safe_virtual_path(&file.path)?);
         if let Some(parent) = destination.parent() {
-            create_private_dir_all(parent)?;
+            if !parent.exists() {
+                create_private_dir_all(parent)?;
+            }
             let canonical_parent = std::fs::canonicalize(parent)?;
             if !canonical_parent.starts_with(&target) {
                 return Err(StorageError::PathIsolation);
@@ -473,27 +540,51 @@ pub async fn restore_snapshot(
         }
         let temporary =
             destination.with_extension(format!("dolmen-tmp-{}", encode_hex(&random_id()?)));
-        let mut output = create_private_file(&temporary)?;
-        let mut offset = 0_u64;
-        while offset < file.size {
-            let length = (1024 * 1024).min(file.size - offset);
-            let plaintext = reader
-                .read_file_range(manifest, &file.path, offset, length)
-                .await?;
-            use std::io::Write;
-            output.write_all(&plaintext)?;
-            offset = offset
-                .checked_add(length)
-                .ok_or(StorageError::InvalidRequest)?;
+        let result = restore_file(reader, manifest, file, &destination, &temporary).await;
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
         }
-        output.sync_all()?;
-        drop(output);
-        std::fs::rename(&temporary, &destination)?;
         restored = restored
             .checked_add(1)
             .ok_or(StorageError::InvalidRequest)?;
     }
     Ok(restored)
+}
+
+async fn restore_file(
+    reader: &RepositoryReader,
+    manifest: &SnapshotManifest,
+    file: &FileEntry,
+    destination: &Path,
+    temporary: &Path,
+) -> Result<()> {
+    let mut output = create_private_file(temporary)?;
+    let mut offset = 0_u64;
+    while offset < file.size {
+        let length = (1024 * 1024).min(file.size - offset);
+        let plaintext = reader
+            .read_file_range(manifest, &file.path, offset, length)
+            .await?;
+        use std::io::Write;
+        output.write_all(&plaintext)?;
+        offset = offset
+            .checked_add(length)
+            .ok_or(StorageError::InvalidRequest)?;
+    }
+    #[cfg(unix)]
+    if let Some(mode) = file.unix_mode {
+        use std::os::unix::fs::PermissionsExt;
+        output.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
+    }
+    let modified = std::time::SystemTime::UNIX_EPOCH
+        .checked_add(std::time::Duration::from_secs(file.modified_unix))
+        .ok_or(StorageError::InvalidRequest)?;
+    output.set_times(std::fs::FileTimes::new().set_modified(modified))?;
+    output.sync_all()?;
+    drop(output);
+    std::fs::rename(temporary, destination)?;
+    Ok(())
 }
 
 fn create_private_file(path: &Path) -> Result<std::fs::File> {

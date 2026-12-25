@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 AND LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
+use std::fmt::Write;
+
 use zeroize::Zeroizing;
 
 use crate::error::{CryptoError, Result};
@@ -105,6 +107,17 @@ impl RecoveryKit {
         })
     }
 
+    pub fn from_input(input: &str) -> Result<Self> {
+        if input.contains("<svg") {
+            let (_, remainder) = input
+                .split_once("<desc id=\"dolmen-recovery-code\">")
+                .ok_or(CryptoError::Format)?;
+            let (code, _) = remainder.split_once("</desc>").ok_or(CryptoError::Format)?;
+            return Self::from_text(code);
+        }
+        Self::from_text(input)
+    }
+
     pub fn from_text(text: &str) -> Result<Self> {
         let encoded = decode_base32(text)?;
         let payload = RecoveryPayload::decode(&encoded)?;
@@ -130,7 +143,25 @@ impl RecoveryKit {
     }
 
     pub fn svg(&self) -> Result<String> {
-        self.matrix.to_svg()
+        let mut svg = String::new();
+        write!(
+            svg,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 600 680\" width=\"600\" height=\"680\" role=\"img\" aria-label=\"Dolmen offline recovery kit\"><desc id=\"dolmen-recovery-code\">{}</desc><title>Dolmen offline recovery kit</title><rect width=\"600\" height=\"680\" fill=\"white\"/><g fill=\"black\" font-family=\"sans-serif\"><text x=\"32\" y=\"42\" font-size=\"25\" font-weight=\"700\">Dolmen recovery kit</text><text x=\"32\" y=\"67\" font-size=\"13\">Store offline. Scan the code or enter the grouped recovery text.</text></g><g transform=\"translate(32 88)\">",
+            self.grouped_text
+        )
+        .map_err(|_| CryptoError::Format)?;
+        svg.push_str(&self.matrix.to_svg()?);
+        svg.push_str("</g><g fill=\"black\" font-family=\"monospace\" font-size=\"18\">");
+        let groups: Vec<&str> = self.grouped_text.split_whitespace().collect();
+        for (index, line) in groups.chunks(4).enumerate() {
+            let y = 466_u32
+                .checked_add(u32::try_from(index).map_err(|_| CryptoError::Limit)? * 28)
+                .ok_or(CryptoError::Limit)?;
+            write!(svg, "<text x=\"32\" y=\"{y}\">{}</text>", line.join(" "))
+                .map_err(|_| CryptoError::Format)?;
+        }
+        svg.push_str("</g><text x=\"32\" y=\"650\" fill=\"black\" font-family=\"sans-serif\" font-size=\"12\">Keep a separate copy in a safe place. Anyone with this kit can unlock the repository.</text></svg>");
+        Ok(svg)
     }
 
     pub fn recovery_key(&self) -> Zeroizing<[u8; 32]> {

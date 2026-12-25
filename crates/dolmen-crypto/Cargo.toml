@@ -6,6 +6,7 @@ rust-version.workspace = true
 license-file.workspace = true
 repository.workspace = true
 description = "Dolmen envelope headers, epoch keys, frame AEAD, and recovery kits"
+include = ["src/**", "tests/**", "Cargo.toml", "LICENSE", "LICENSE-APACHE", "NOTICE"]
 
 [dependencies]
 aes-gcm.workspace = true

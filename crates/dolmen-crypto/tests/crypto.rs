@@ -285,7 +285,7 @@ fn independent_mask(mask: u8, x: usize, y: usize) -> Result<bool, CryptoError> {
         1 => Ok(y.is_multiple_of(2)),
         2 => Ok(x.is_multiple_of(3)),
         3 => Ok((x + y).is_multiple_of(3)),
-        4 => Ok((x / 2 + y / 3).is_multiple_of(2)),
+        4 => Ok((y / 2 + x / 3).is_multiple_of(2)),
         5 => Ok((x * y) % 2 + (x * y) % 3 == 0),
         6 => Ok(((x * y) % 2 + (x * y) % 3).is_multiple_of(2)),
         7 => Ok(((x + y) % 2 + (x * y) % 3).is_multiple_of(2)),
@@ -307,4 +307,99 @@ fn gf_mul(mut x: u8, mut y: u8) -> u8 {
         y >>= 1;
     }
     result
+}
+
+fn refresh_header_crc(encoded: &mut [u8]) -> TestResult {
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(encoded.get(..40).ok_or(CryptoError::Format)?);
+    hasher.update(encoded.get(44..8252).ok_or(CryptoError::Format)?);
+    let crc = hasher.finalize().to_le_bytes();
+    encoded
+        .get_mut(40..44)
+        .ok_or(CryptoError::Format)?
+        .copy_from_slice(&crc);
+    Ok(())
+}
+
+#[test]
+fn header_authenticates_public_slot_metadata_and_rejects_duplicate_ids() -> TestResult {
+    let mut unlocked = Header::initialize(FrameCipher::Aes256Gcm, b"password", "Primary", FAST)?;
+    unlocked.add_slot(NewSlot {
+        label: "Backup key",
+        costs: FAST,
+        input: SlotInput::Fido2 {
+            secret: &[7_u8; 32],
+            credential_id: b"second-slot",
+            rp_id: "dolmen.local",
+            require_pin: true,
+        },
+    })?;
+    let encoded = unlocked.header.encode()?;
+    for (offset, value) in [(9, 3), (558, 0), (958, b'X'), (732, b'Y')] {
+        let mut tampered = encoded.clone();
+        if offset == 9 {
+            let cipher = tampered.get_mut(offset).ok_or(CryptoError::Format)?;
+            *cipher ^= value;
+        } else if offset == 558 {
+            let flags = tampered
+                .get_mut(offset..offset + 2)
+                .ok_or(CryptoError::Format)?;
+            flags.copy_from_slice(&u16::from(value).to_le_bytes());
+        } else {
+            let byte = tampered.get_mut(offset).ok_or(CryptoError::Format)?;
+            *byte = value;
+        }
+        refresh_header_crc(&mut tampered)?;
+        let header = Header::decode(&tampered)?;
+        assert!(header.unlock_with_password(b"password").is_err());
+    }
+
+    let mut duplicate = encoded;
+    let first = duplicate.get(44..556).ok_or(CryptoError::Format)?.to_vec();
+    duplicate
+        .get_mut(556..1068)
+        .ok_or(CryptoError::Format)?
+        .copy_from_slice(&first);
+    refresh_header_crc(&mut duplicate)?;
+    assert!(Header::decode(&duplicate).is_err());
+    Ok(())
+}
+
+#[test]
+fn single_slot_epoch_rotation_replaces_payload_key_and_prunes_old_epochs() -> TestResult {
+    let mut unlocked = Header::initialize(FrameCipher::Aes256Gcm, b"old", "Primary", FAST)?;
+    let before = unlocked.to_locked_bytes()?;
+    unlocked.rotate_password_with_epoch(1, b"new", FAST, true)?;
+    let after = unlocked.to_locked_bytes()?;
+    assert_ne!(before.get(..32), after.get(..32));
+    assert_eq!(unlocked.keyring().active_epoch(), 1);
+    let encoded = unlocked.header.encode()?;
+    assert!(
+        Header::decode(&encoded)?
+            .unlock_with_password(b"new")
+            .is_ok()
+    );
+    assert!(matches!(
+        unlocked.remove_epoch(1),
+        Err(CryptoError::ActiveEpoch)
+    ));
+    unlocked.remove_epoch(0)?;
+    assert!(unlocked.keyring().key(0).is_err());
+    let encoded = unlocked.header.encode()?;
+    let decoded = Header::decode(&encoded)?.unlock_with_password(b"new")?;
+    assert!(decoded.keyring().key(0).is_err());
+    Ok(())
+}
+
+#[test]
+fn printable_svg_recovery_kit_is_directly_recoverable() -> TestResult {
+    let (kit, key) = RecoveryKit::generate()?;
+    let svg = kit.svg()?;
+    assert!(svg.contains("<desc id=\"dolmen-recovery-code\">"));
+    assert!(svg.contains("<text"));
+    let decoded = RecoveryKit::from_input(&svg)?;
+    assert_eq!(decoded.recovery_key().as_slice(), key.as_slice());
+    let raw = RecoveryKit::from_input(kit.grouped_text())?;
+    assert_eq!(raw.recovery_key().as_slice(), key.as_slice());
+    Ok(())
 }

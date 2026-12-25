@@ -4,7 +4,7 @@
 use std::error::Error;
 use std::io::Cursor;
 
-use dolmen_crypto::FrameCipher;
+use dolmen_crypto::{FrameCipher, Header, KdfCosts};
 use dolmen_format::{
     ChunkCodec, Chunker, Extent, FormatError, Pack, PackBuilder, PackKind, PlainChunk,
     PreparedChunk, SeekTable, StorageProfile, parse_trailer,
@@ -196,5 +196,68 @@ fn cumulative_extent_seek_crosses_chunks_in_logarithmic_lookup() -> TestResult {
         Some((0, 10))
     );
     assert!(table.locate(299, 2).is_err());
+    Ok(())
+}
+
+#[test]
+fn catalog_envelopes_round_trip_multiple_frames_and_reject_tampering() -> TestResult {
+    let unlocked = Header::initialize(
+        FrameCipher::Aes256Gcm,
+        b"password",
+        "Primary",
+        KdfCosts {
+            m_cost: 1024,
+            t_cost: 1,
+            p_cost: 1,
+        },
+    )?;
+    let entries = (0..3000_u64)
+        .map(|index| dolmen_format::FileEnvelopeEntry {
+            path: format!("folder/file-{index:05}.txt"),
+            size: 1,
+            modified_unix: 10,
+            created_unix: Some(9),
+            unix_mode: Some(0o640),
+            windows_attributes: None,
+            mime_type: "text/plain".to_owned(),
+            width: None,
+            height: None,
+            duration_ms: None,
+            preview_snippet: Some("preview text".repeat(12)),
+            thumbnail: None,
+        })
+        .collect::<Vec<_>>();
+    let id = [8_u8; 16];
+    let envelope = dolmen_format::SnapshotEnvelope {
+        version: 1,
+        generation: 0,
+        id,
+        created_unix: 10,
+        epoch: 0,
+        tags: vec!["test".to_owned()],
+        logical_bytes: 3000,
+        manifest_path: "meta/00/test.pack".to_owned(),
+        entries,
+    };
+    let sealed =
+        dolmen_format::seal_envelope(&envelope, unlocked.keyring(), FrameCipher::Aes256Gcm)?;
+    assert!(sealed.bytes.len() >= 64 * 1024);
+    let decoded = dolmen_format::open_envelope(
+        &sealed.bytes,
+        &id,
+        unlocked.keyring(),
+        FrameCipher::Aes256Gcm,
+    )?;
+    assert_eq!(decoded.id, id);
+    assert_eq!(decoded.entries.len(), 3000);
+    assert_eq!(decoded.logical_bytes, 3000);
+    assert!(decoded.entry("folder/file-00000.txt").is_some());
+    let mut tampered = sealed.bytes;
+    let byte = tampered.get_mut(20).ok_or(FormatError::Integrity)?;
+    *byte ^= 1;
+    assert!(
+        dolmen_format::open_envelope(&tampered, &id, unlocked.keyring(), FrameCipher::Aes256Gcm,)
+            .is_err()
+    );
     Ok(())
 }

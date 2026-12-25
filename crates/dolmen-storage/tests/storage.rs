@@ -197,3 +197,59 @@ async fn rejects_forbidden_source_paths() -> TestResult {
     assert!(result.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn catalog_metadata_queries_avoid_extent_packs() -> TestResult {
+    let temporary = TestDir::new()?;
+    let repo_path = temporary.path().join("repository");
+    let (unlocked, repository) = initialized(&repo_path).await?;
+    let source = temporary.path().join("source");
+    std::fs::create_dir(&source)?;
+    image::DynamicImage::new_rgb8(16, 16).save(source.join("image.png"))?;
+    std::fs::write(source.join("note.txt"), b"metadata preview")?;
+    let cache_key = *unlocked
+        .keyring()
+        .derive_subkey(0, "dolmen.v1.local-cache-index")?;
+    let index = Arc::new(EncryptedIndex::open(
+        &temporary.path().join("index.db"),
+        cache_key,
+    )?);
+    let report = create_snapshot(
+        repository.clone(),
+        &unlocked,
+        SnapshotRequest {
+            sources: vec![source],
+            tags: vec!["metadata".to_owned()],
+            excludes: Vec::new(),
+        },
+        Some(index.clone()),
+    )
+    .await?;
+    let reader = RepositoryReader::new(
+        repository.clone(),
+        unlocked.keyring().clone(),
+        unlocked.header.cipher,
+    )
+    .with_index(index);
+    repository.clear_read_counts();
+    let summaries = reader.list_snapshots(None).await?;
+    assert_eq!(summaries.len(), 1);
+    let envelope = reader.find_envelope(&report.summary.id).await?;
+    let image = envelope.entry("source/image.png").ok_or("image")?;
+    assert_eq!(image.width, Some(16));
+    assert_eq!(image.height, Some(16));
+    assert!(image.thumbnail.is_some());
+    let note = envelope.entry("source/note.txt").ok_or("note")?;
+    assert_eq!(note.preview_snippet.as_deref(), Some("metadata preview"));
+    assert_eq!(note.mime_type, "text/plain");
+    let counts = repository.read_counts();
+    assert_eq!(counts.get("data"), None);
+    assert_eq!(counts.get("nursery"), None);
+    assert_eq!(counts.get("meta"), None);
+    let (_, _) = reader.find_snapshot(&report.summary.id).await?;
+    let counts = repository.read_counts();
+    assert!(counts.contains_key("meta"));
+    assert_eq!(counts.get("data"), None);
+    assert_eq!(counts.get("nursery"), None);
+    Ok(())
+}

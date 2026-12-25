@@ -75,6 +75,7 @@ async fn initialize_repository<R: tauri::Runtime>(
     profile: StorageProfile,
     cipher: FrameCipher,
     password: Secret,
+    cloud: Option<CloudSecret>,
 ) -> Result<String, String> {
     let descriptor = RepositoryDescriptor::parse(&repository, Some(profile))
         .map_err(|error| error.to_string())?;
@@ -85,7 +86,7 @@ async fn initialize_repository<R: tauri::Runtime>(
             profile,
             cipher,
             password,
-            cloud: None,
+            cloud,
             export_recovery: None,
         },
     )
@@ -162,9 +163,26 @@ async fn create_snapshot<R: tauri::Runtime>(
 async fn inspect_snapshot<R: tauri::Runtime>(
     app: AppHandle<R>,
     snapshot_id: String,
-) -> Result<dolmen_storage::SnapshotManifest, String> {
+) -> Result<dolmen_storage::SnapshotEnvelope, String> {
     match request(&app, DaemonRequest::InspectSnapshot { snapshot_id }).await? {
         DaemonResponse::Snapshot(manifest) => Ok(*manifest),
+        _ => Err("Unexpected service response.".to_owned()),
+    }
+}
+
+#[tauri::command]
+async fn inspect_snapshot_file<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    snapshot_id: String,
+    path: String,
+) -> Result<dolmen_storage::FileEnvelopeEntry, String> {
+    match request(
+        &app,
+        DaemonRequest::InspectSnapshotFile { snapshot_id, path },
+    )
+    .await?
+    {
+        DaemonResponse::SnapshotFile(entry) => Ok(*entry),
         _ => Err("Unexpected service response.".to_owned()),
     }
 }
@@ -174,13 +192,14 @@ async fn restore_snapshot<R: tauri::Runtime>(
     app: AppHandle<R>,
     snapshot_id: String,
     target: PathBuf,
+    includes: Vec<String>,
 ) -> Result<u64, String> {
     match request(
         &app,
         DaemonRequest::RestoreSnapshot {
             snapshot_id,
             target,
-            includes: Vec::new(),
+            includes,
         },
     )
     .await?
@@ -294,6 +313,134 @@ async fn stop_stream<R: tauri::Runtime>(
 }
 
 #[tauri::command]
+async fn list_streams(app: AppHandle) -> Result<Vec<StreamInfo>, String> {
+    match request(&app, DaemonRequest::ListStreams).await? {
+        DaemonResponse::Streams(streams) => Ok(streams),
+        _ => Err("Unexpected service response.".to_owned()),
+    }
+}
+
+#[tauri::command]
+async fn list_mounts(app: AppHandle) -> Result<Vec<MountInfo>, String> {
+    match request(&app, DaemonRequest::ListMounts).await? {
+        DaemonResponse::Mounts(mounts) => Ok(mounts),
+        _ => Err("Unexpected service response.".to_owned()),
+    }
+}
+
+#[tauri::command]
+async fn mount_repository(
+    app: AppHandle,
+    snapshot_id: Option<String>,
+    mountpoint: PathBuf,
+    driver: MountDriver,
+    metadata_only: bool,
+) -> Result<MountInfo, String> {
+    match request(
+        &app,
+        DaemonRequest::MountRepo {
+            snapshot_id,
+            mountpoint,
+            driver,
+            hydration: if metadata_only {
+                MountHydrationMode::MetadataOnly
+            } else {
+                MountHydrationMode::SmartOnDemand
+            },
+            foreground: false,
+        },
+    )
+    .await?
+    {
+        DaemonResponse::Mount(info) => Ok(info),
+        _ => Err("Unexpected service response.".to_owned()),
+    }
+}
+
+#[tauri::command]
+async fn unmount_repository(app: AppHandle, mountpoint: PathBuf) -> Result<(), String> {
+    request(&app, DaemonRequest::UnmountRepo { mountpoint }).await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_mount_hydration(
+    app: AppHandle,
+    id: String,
+    metadata_only: bool,
+) -> Result<MountInfo, String> {
+    match request(
+        &app,
+        DaemonRequest::SetMountHydration {
+            id,
+            hydration: if metadata_only {
+                MountHydrationMode::MetadataOnly
+            } else {
+                MountHydrationMode::SmartOnDemand
+            },
+        },
+    )
+    .await?
+    {
+        DaemonResponse::Mount(info) => Ok(info),
+        _ => Err("Unexpected service response.".to_owned()),
+    }
+}
+
+#[tauri::command]
+async fn reveal_in_file_manager(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        if path.is_empty() || path.contains('\0') {
+            return Err("Choose a mounted folder first.".to_owned());
+        }
+        #[cfg(unix)]
+        if !std::fs::metadata(&path)
+            .map_err(|_| "The mounted folder is unavailable.".to_owned())?
+            .is_dir()
+        {
+            return Err("The mount target is not a folder.".to_owned());
+        }
+        #[cfg(windows)]
+        let mut command = std::process::Command::new("explorer");
+        #[cfg(unix)]
+        let mut command = default_opener()?;
+        command
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        drop(
+            command
+                .spawn()
+                .map_err(|_| "The file manager could not be opened.".to_owned())?,
+        );
+        Ok(())
+    })
+    .await
+    .map_err(|_| "The file manager request closed unexpectedly.".to_owned())?
+}
+
+#[tauri::command]
+async fn choose_recovery_file(app: AppHandle) -> Result<Option<Secret>, String> {
+    tokio::task::spawn_blocking(move || {
+        let path = app
+            .dialog()
+            .file()
+            .set_title("Open a Dolmen recovery kit")
+            .add_filter("Dolmen recovery kit", &["svg", "txt"])
+            .blocking_pick_file();
+        path.map(|path| {
+            std::fs::read_to_string(path.to_string())
+                .map(Secret::new)
+                .map_err(|_| "The recovery kit could not be read.".to_owned())
+        })
+        .transpose()
+    })
+    .await
+    .map_err(|_| "The recovery file dialog closed unexpectedly.".to_owned())?
+}
+
+#[tauri::command]
 async fn choose_folder(app: AppHandle, title: String) -> Result<Option<String>, String> {
     tokio::task::spawn_blocking(move || {
         app.dialog()
@@ -383,6 +530,7 @@ pub fn run() {
             list_snapshots,
             create_snapshot,
             inspect_snapshot,
+            inspect_snapshot_file,
             restore_snapshot,
             list_slots,
             enroll_biometric,
@@ -392,6 +540,13 @@ pub fn run() {
             revoke_slot,
             start_stream,
             stop_stream,
+            list_streams,
+            list_mounts,
+            mount_repository,
+            unmount_repository,
+            set_mount_hydration,
+            reveal_in_file_manager,
+            choose_recovery_file,
             choose_folder,
             choose_recovery_path,
             get_home_directory,
@@ -501,6 +656,7 @@ mod tests {
             StorageProfile::SyncFolder,
             FrameCipher::Aes256Gcm,
             Secret::new("desktop test password".to_owned()),
+            None,
         )
         .await?;
         assert!(!repo_uuid.is_empty());
@@ -533,15 +689,26 @@ mod tests {
         assert_eq!(manifest.id_hex(), report.summary.id);
         assert!(
             manifest
-                .files
+                .entries
                 .iter()
                 .any(|file| file.path == "source/note.txt")
         );
+
+        let entry = inspect_snapshot_file(
+            app.handle().clone(),
+            manifest.id_hex(),
+            "source/note.txt".to_owned(),
+        )
+        .await?;
+        assert_eq!(entry.path, "source/note.txt");
+        assert_eq!(entry.size, 17);
+        assert_eq!(entry.mime_type, "text/plain");
 
         let restored = restore_snapshot(
             app.handle().clone(),
             report.summary.id,
             temporary.0.join("restored"),
+            Vec::new(),
         )
         .await?;
         assert_eq!(restored, 2);

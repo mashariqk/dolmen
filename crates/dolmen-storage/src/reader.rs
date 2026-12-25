@@ -6,14 +6,16 @@ use std::sync::Arc;
 use dolmen_crypto::{EpochKeyring, FrameCipher, open_frame};
 use dolmen_format::{
     ChunkCodec, DATA_AEAD_CONTEXT, ExtentSlice, META_AEAD_CONTEXT, Pack, PackEntry, PackMetadata,
-    encode_hex, parse_trailer,
+    SnapshotEnvelope, encode_hex, parse_trailer,
 };
 use moka::future::Cache;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
+use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
+use crate::cache_index::EncryptedIndex;
 use crate::error::{Result, StorageError};
-use crate::manifest::{SnapshotManifest, SnapshotSummary};
+use crate::manifest::{SnapshotManifest, SnapshotSummary, envelope_from_manifest};
 use crate::transport::Repository;
 
 const FRAME_CACHE_BYTES: u64 = 256 * 1024 * 1024;
@@ -31,6 +33,7 @@ struct DecryptWindow<'a> {
 
 #[derive(Default)]
 struct SequentialState {
+    path: Option<String>,
     last_end: Option<u64>,
     streak: u8,
     next_prefetch: u64,
@@ -39,11 +42,13 @@ struct SequentialState {
 #[derive(Clone)]
 pub struct RepositoryReader {
     repository: Arc<Repository>,
-    keyring: Arc<EpochKeyring>,
+    keyring: Arc<RwLock<Option<EpochKeyring>>>,
     cipher: FrameCipher,
     frames: Cache<String, Arc<Zeroizing<Vec<u8>>>>,
     footers: Cache<String, Arc<PackMetadata>>,
     sequential: Arc<Mutex<SequentialState>>,
+    prefetch: Arc<Mutex<JoinSet<()>>>,
+    index: Arc<std::sync::RwLock<Option<Arc<EncryptedIndex>>>>,
 }
 
 impl RepositoryReader {
@@ -69,12 +74,25 @@ impl RepositoryReader {
             .build();
         Self {
             repository,
-            keyring: Arc::new(keyring),
+            keyring: Arc::new(RwLock::new(Some(keyring))),
             cipher,
             frames,
             footers,
             sequential: Arc::new(Mutex::new(SequentialState::default())),
+            prefetch: Arc::new(Mutex::new(JoinSet::new())),
+            index: Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    pub fn with_index(self, index: Arc<EncryptedIndex>) -> Self {
+        if let Ok(mut slot) = self.index.write() {
+            *slot = Some(index);
+        }
+        self
+    }
+
+    fn index(&self) -> Option<Arc<EncryptedIndex>> {
+        self.index.read().ok().and_then(|index| index.clone())
     }
 
     pub fn repository(&self) -> &Arc<Repository> {
@@ -88,6 +106,11 @@ impl RepositoryReader {
     }
 
     pub async fn invalidate(&self) {
+        self.prefetch.lock().await.abort_all();
+        drop(self.keyring.write().await.take());
+        if let Ok(mut slot) = self.index.write() {
+            drop(slot.take());
+        }
         self.frames.invalidate_all();
         self.footers.invalidate_all();
         self.frames.run_pending_tasks().await;
@@ -96,22 +119,36 @@ impl RepositoryReader {
         *sequential = SequentialState::default();
     }
 
+    async fn derive_key(&self, epoch: u32, context: &'static str) -> Result<Zeroizing<[u8; 32]>> {
+        self.keyring
+            .read()
+            .await
+            .as_ref()
+            .ok_or(StorageError::Integrity)?
+            .derive_subkey(epoch, context)
+            .map_err(Into::into)
+    }
+
     pub async fn load_manifest(&self, path: &str) -> Result<SnapshotManifest> {
         let bytes = self.repository.read_whole(path, 4 * 1024 * 1024).await?;
         let pack = Pack::parse(bytes)?;
-        let entry = pack
-            .metadata
-            .footer
-            .entries
-            .first()
-            .ok_or(StorageError::Integrity)?;
+        if pack.metadata.footer.entries.is_empty() {
+            return Err(StorageError::Integrity);
+        }
         let key = self
-            .keyring
-            .derive_subkey(pack.metadata.epoch, META_AEAD_CONTEXT)?;
-        let plaintext = pack.read_chunk_range(entry, 0, entry.logical_length, &key, self.cipher)?;
-        let manifest: SnapshotManifest = postcard::from_bytes(&plaintext)?;
+            .derive_key(pack.metadata.epoch, META_AEAD_CONTEXT)
+            .await?;
+        let mut plaintext = Zeroizing::new(Vec::new());
+        for entry in &pack.metadata.footer.entries {
+            let chunk = pack.read_chunk_range(entry, 0, entry.logical_length, &key, self.cipher)?;
+            plaintext.extend_from_slice(&chunk);
+        }
+        let mut manifest: SnapshotManifest = postcard::from_bytes(&plaintext)?;
         if manifest.version != 1 || manifest.epoch != pack.metadata.epoch {
             return Err(StorageError::Integrity);
+        }
+        if manifest.metadata_parts.is_empty() {
+            manifest.metadata_parts = vec![path.to_owned()];
         }
         for file in &manifest.files {
             dolmen_format::SeekTable::new(file.size, file.extents.clone())?;
@@ -120,24 +157,42 @@ impl RepositoryReader {
     }
 
     pub async fn list_snapshots(&self, tag: Option<&str>) -> Result<Vec<SnapshotSummary>> {
-        let mut paths = self.repository.list("meta/").await?;
-        paths.sort();
-        let mut latest = std::collections::BTreeMap::new();
-        for path in paths {
-            let manifest = self.load_manifest(&path).await?;
-            if tag.is_some_and(|tag| !manifest.tags.iter().any(|candidate| candidate == tag)) {
-                continue;
-            }
-            let summary = manifest.summary(path.clone());
-            let id = manifest.id_hex();
-            if latest
-                .get(&id)
-                .is_none_or(|(generation, existing): &(u64, SnapshotSummary)| {
+        let mut catalog_paths = self.repository.list("catalog/").await?;
+        catalog_paths.sort();
+        let mut latest: std::collections::BTreeMap<String, (u64, SnapshotSummary)> =
+            std::collections::BTreeMap::new();
+        if catalog_paths.is_empty() {
+            let mut paths = self.repository.list("meta/").await?;
+            paths.sort();
+            for path in paths {
+                let manifest = self.load_manifest(&path).await?;
+                if tag.is_some_and(|tag| !manifest.tags.iter().any(|candidate| candidate == tag)) {
+                    continue;
+                }
+                let summary = manifest.summary(path.clone());
+                let id = manifest.id_hex();
+                if latest.get(&id).is_none_or(|(generation, existing)| {
                     manifest.generation > *generation
                         || (manifest.generation == *generation && path > existing.manifest_path)
-                })
-            {
-                latest.insert(id, (manifest.generation, summary));
+                }) {
+                    latest.insert(id, (manifest.generation, summary));
+                }
+            }
+        } else {
+            for path in catalog_paths {
+                let envelope = self.load_envelope(&path).await?;
+                if tag.is_some_and(|tag| !envelope.tags.iter().any(|candidate| candidate == tag)) {
+                    continue;
+                }
+                let summary = Self::envelope_summary(&envelope);
+                let id = envelope.id_hex();
+                if latest.get(&id).is_none_or(|(generation, existing)| {
+                    envelope.generation > *generation
+                        || (envelope.generation == *generation
+                            && envelope.manifest_path > existing.manifest_path)
+                }) {
+                    latest.insert(id, (envelope.generation, summary));
+                }
             }
         }
         let mut summaries: Vec<_> = latest.into_values().map(|(_, summary)| summary).collect();
@@ -148,6 +203,102 @@ impl RepositoryReader {
                 .then_with(|| left.id.cmp(&right.id))
         });
         Ok(summaries)
+    }
+
+    pub async fn list_envelopes(&self, tag: Option<&str>) -> Result<Vec<SnapshotEnvelope>> {
+        let mut paths = self.repository.list("catalog/").await?;
+        paths.sort();
+        let mut envelopes = Vec::new();
+        if paths.is_empty() {
+            let mut manifests = self.repository.list("meta/").await?;
+            manifests.sort();
+            for path in manifests {
+                let manifest = self.load_manifest(&path).await?;
+                envelopes.push(envelope_from_manifest(&manifest, path));
+            }
+        } else {
+            for path in paths {
+                envelopes.push(self.load_envelope(&path).await?);
+            }
+        }
+        envelopes.retain(|envelope| {
+            tag.is_none_or(|tag| envelope.tags.iter().any(|candidate| candidate == tag))
+        });
+        envelopes.sort_by(|left, right| {
+            right
+                .created_unix
+                .cmp(&left.created_unix)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(envelopes)
+    }
+
+    pub async fn load_envelope(&self, path: &str) -> Result<SnapshotEnvelope> {
+        let id = Self::envelope_id(path)?;
+        if let Some(index) = self.index()
+            && let Some(envelope) = index.lookup_envelope(&id, path)?
+        {
+            return Ok(envelope);
+        }
+        let bytes = self.repository.read_whole(path, 4 * 1024 * 1024).await?;
+        let keyring_guard = self.keyring.read().await;
+        let envelope = dolmen_format::open_envelope(
+            &bytes,
+            &id,
+            keyring_guard.as_ref().ok_or(StorageError::Integrity)?,
+            self.cipher,
+        )?;
+        drop(keyring_guard);
+        if let Some(index) = self.index() {
+            index.store_envelope(&envelope)?;
+        }
+        Ok(envelope)
+    }
+
+    pub async fn find_envelope(&self, id: &str) -> Result<SnapshotEnvelope> {
+        let id = Self::decode_snapshot_id(id)?;
+        let path = dolmen_format::catalog_path(&id)?;
+        if self.repository.exists(&path).await? {
+            return self.load_envelope(&path).await;
+        }
+        let (manifest, manifest_path) = self.find_snapshot(&encode_hex(&id)).await?;
+        Ok(envelope_from_manifest(&manifest, manifest_path))
+    }
+
+    fn envelope_summary(envelope: &SnapshotEnvelope) -> SnapshotSummary {
+        SnapshotSummary {
+            id: envelope.id_hex(),
+            generation: envelope.generation,
+            created_unix: envelope.created_unix,
+            epoch: envelope.epoch,
+            tags: envelope.tags.clone(),
+            file_count: envelope.entries.len(),
+            logical_bytes: envelope.logical_bytes,
+            manifest_path: envelope.manifest_path.clone(),
+        }
+    }
+
+    fn envelope_id(path: &str) -> Result<[u8; 16]> {
+        let name = path
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_suffix(".env"))
+            .ok_or(StorageError::InvalidRequest)?;
+        Self::decode_snapshot_id(name)
+    }
+
+    fn decode_snapshot_id(value: &str) -> Result<[u8; 16]> {
+        if value.len() != 32 {
+            return Err(StorageError::NotFound);
+        }
+        let mut id = [0_u8; 16];
+        for (index, byte) in id.iter_mut().enumerate() {
+            let start = index.checked_mul(2).ok_or(StorageError::InvalidRequest)?;
+            let end = start.checked_add(2).ok_or(StorageError::InvalidRequest)?;
+            let pair = value.get(start..end).ok_or(StorageError::NotFound)?;
+            *byte = u8::from_str_radix(pair, 16).map_err(|_| StorageError::NotFound)?;
+        }
+        Ok(id)
     }
 
     pub async fn find_snapshot(&self, id: &str) -> Result<(SnapshotManifest, String)> {
@@ -227,12 +378,19 @@ impl RepositoryReader {
                 window.pack_read_end,
             )
             .await?;
+        if metadata.kind != dolmen_format::PackKind::Metadata {
+            let size = u64::try_from(metadata.kind.size(self.repository.descriptor().profile))
+                .map_err(|_| StorageError::InvalidRequest)?;
+            self.repository
+                .mark_hydrated(&slice.pack_path, size)
+                .await?;
+        }
         let context = if metadata.kind == dolmen_format::PackKind::Metadata {
             META_AEAD_CONTEXT
         } else {
             DATA_AEAD_CONTEXT
         };
-        let key = self.keyring.derive_subkey(metadata.epoch, context)?;
+        let key = self.derive_key(metadata.epoch, context).await?;
         self.decrypt_window(DecryptWindow {
             epoch: metadata.epoch,
             entry,
@@ -386,7 +544,6 @@ impl RepositoryReader {
             .await?;
         let metadata = Arc::new(PackMetadata::parse(&header, &footer, size_usize)?);
         self.footers.insert(path.to_owned(), metadata.clone()).await;
-        self.repository.mark_hydrated(path, size).await?;
         Ok(metadata)
     }
 
@@ -397,31 +554,44 @@ impl RepositoryReader {
         offset: u64,
         length: u64,
     ) {
+        if length == 0 {
+            return;
+        }
         let Some(end) = offset.checked_add(length) else {
             return;
         };
+        let file_size = match manifest.file(&path) {
+            Ok(file) => file.size,
+            Err(_) => return,
+        };
         let mut state = self.sequential.lock().await;
-        if state.last_end == Some(offset) {
+        if state.path.as_deref() == Some(path.as_str()) && state.last_end == Some(offset) {
             state.streak = state.streak.saturating_add(1);
         } else {
             state.streak = 1;
+            state.next_prefetch = end;
         }
+        state.path = Some(path.clone());
         state.last_end = Some(end);
-        if state.streak < 2 || end < state.next_prefetch {
+        if state.streak < 2 || end < state.next_prefetch || end >= file_size {
             return;
         }
-        state.next_prefetch = end.saturating_add(PREFETCH_WINDOW * 3);
+        state.next_prefetch = end.saturating_add(PREFETCH_WINDOW * 3).min(file_size);
         drop(state);
         for ahead in 0..3_u64 {
+            let start = end.saturating_add(ahead * PREFETCH_WINDOW);
+            if start >= file_size {
+                break;
+            }
+            let length = PREFETCH_WINDOW.min(file_size.saturating_sub(start));
             let reader = self.fork();
             let manifest = manifest.clone();
             let path = path.clone();
-            let start = end.saturating_add(ahead * PREFETCH_WINDOW);
-            drop(tokio::spawn(async move {
+            self.prefetch.lock().await.spawn(async move {
                 let _ = reader
-                    .read_file_range_inner(&manifest, &path, start, PREFETCH_WINDOW)
+                    .read_file_range_inner(&manifest, &path, start, length)
                     .await;
-            }));
+            });
         }
     }
 }

@@ -22,9 +22,13 @@ memlock     crypto     auth
 
 `dolmen-crypto` and `dolmen-format` must remain free of CLI, Tauri, socket, HTTP, and cloud-network dependencies. UI and terminal presentation never become library trust boundaries.
 
+## Encrypted catalog and shared drive
+
+Every new snapshot writes a quantized `DLMNEV01` envelope under `catalog/`, sealed with `dolmen.v1.catalog-aead`. Envelopes contain bounded file metadata, previews, and thumbnails but no extents. `RepositoryReader` uses the encrypted local cache first; new snapshot listing, inspection, mount enumeration, and directory metadata must not read `meta/`, `data/`, or `nursery/`. Content manifests load only for an explicit content read. WebDAV and NFSv3 share the same VFS, with `/latest` and timestamped snapshot trees, `.dolmen-meta` sidecars, OS probe blocking, and live `MetadataOnly` enforcement. Never weaken this shield to make a shell preview work.
+
 ## Session separation
 
-1. **Active session state** records `ColdCredentialUnlock`, `DeviceBiometricUnlock`, or `SoftLockResume`; these states are not interchangeable authorization evidence.
+1. **Active session state** records `ColdCredentialUnlock`, `DeviceBiometricUnlock`, or `SoftLockResume`; these states are not interchangeable authorization evidence. Soft resume requires device unseal and authenticated header unwrap.
 2. **Human re-verification target** is an enrolled Master Password or FIDO2 slot. Password rotation, slot mutation, recovery export, epoch advance, and remote credential export reject biometric-only evidence with `HumanVerificationRequired`.
 3. **Active repository path** is the current `repo_id` plus canonical descriptor in the daemon session. Every operation uses this live selection after repository switches; no operation falls back to a startup-only path.
 

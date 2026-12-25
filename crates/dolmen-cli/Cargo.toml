@@ -6,6 +6,7 @@ rust-version.workspace = true
 license-file.workspace = true
 repository.workspace = true
 description = "Thin command-line client for dolmend"
+include = ["main.rs", "Cargo.toml", "LICENSE", "LICENSE-APACHE", "NOTICE"]
 
 [[bin]]
 name = "dolmen"

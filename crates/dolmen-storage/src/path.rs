@@ -83,20 +83,52 @@ pub fn create_private_dir_all(path: &Path) -> Result<()> {
 
 pub fn atomic_secret_write(path: &Path, bytes: &[u8]) -> Result<()> {
     validate_raw(path)?;
-    if let Some(parent) = path.parent() {
+    let parent = path.parent().ok_or(StorageError::PathIsolation)?;
+    if !parent.exists() {
         create_private_dir_all(parent)?;
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    validate_canonical(&std::fs::canonicalize(parent)?)?;
+    if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(StorageError::PathIsolation);
     }
-    let mut file = options.open(path)?;
-    use std::io::Write;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    let unique = dolmen_format::encode_hex(&dolmen_format::random_id()?);
+    let temporary = path.with_extension(format!("dolmen-tmp-{unique}"));
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        use std::io::Write;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&temporary, path, &unique)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn replace_file(temporary: &Path, destination: &Path, unique: &str) -> Result<()> {
+    if !destination.exists() {
+        std::fs::rename(temporary, destination)?;
+        return Ok(());
+    }
+    if !std::fs::metadata(destination)?.is_file() {
+        return Err(StorageError::PathIsolation);
+    }
+    let backup = destination.with_extension(format!("dolmen-backup-{unique}"));
+    std::fs::rename(destination, &backup)?;
+    if let Err(error) = std::fs::rename(temporary, destination) {
+        let _ = std::fs::rename(&backup, destination);
+        return Err(error.into());
+    }
+    std::fs::remove_file(backup)?;
     Ok(())
 }
 
